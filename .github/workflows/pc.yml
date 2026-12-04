@@ -1,0 +1,54 @@
+name: pc
+on:
+  workflow_dispatch:
+    inputs:
+      pc_id: { required: true }
+      secret: { required: true }
+      minutes: { required: true }
+
+jobs:
+  pc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 250
+    env:
+      SB: https://hnmhyyhsfvvhhkmpgfuf.supabase.co
+      KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImhubWh5eWhzZnZ2aGhrbXBnZnVmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYzMzgxNDQsImV4cCI6MjExMTkxNDE0NH0.Hsx2WpovRKhcK0iv9WLq7NRnO3VLsb0PgM49AHdWLEc
+      PC_ID: ${{ inputs.pc_id }}
+      SECRET: ${{ inputs.secret }}
+      MINUTES: ${{ inputs.minutes }}
+    steps:
+      - name: Instalar desktop
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y xfce4 xfce4-terminal tigervnc-standalone-server novnc websockify
+          mkdir -p ~/.vnc
+          printf '#!/bin/sh\nstartxfce4 &\n' > ~/.vnc/xstartup
+          chmod +x ~/.vnc/xstartup
+          vncserver :1 -geometry 1366x768 -SecurityTypes None --I-KNOW-THIS-IS-INSECURE
+          websockify -D --web=/usr/share/novnc 6080 localhost:5901
+
+      - name: Abrir túnel
+        run: |
+          curl -sL -o cf https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x cf
+          nohup ./cf tunnel --url http://localhost:6080 > cf.log 2>&1 &
+          for i in $(seq 1 30); do
+            URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' cf.log | head -1)
+            [ -n "$URL" ] && break
+            sleep 2
+          done
+          curl -s "$SB/rest/v1/rpc/pc_ready" -H "apikey: $KEY" -H "Content-Type: application/json" \
+            -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\",\"p_url\":\"$URL\"}"
+
+      - name: Manter ligado até acabar o tempo
+        run: |
+          END=$(( $(date +%s) + MINUTES * 60 ))
+          while [ "$(date +%s)" -lt "$END" ]; do
+            S=$(curl -s "$SB/rest/v1/rpc/pc_status" -H "apikey: $KEY" -H "Content-Type: application/json" \
+              -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\"}" | tr -d '"')
+            [ "$S" = "ativo" ] || [ "$S" = "iniciando" ] || break
+            sleep 20
+          done
+          curl -s "$SB/rest/v1/rpc/pc_end" -H "apikey: $KEY" -H "Content-Type: application/json" \
+            -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\"}"
+            
