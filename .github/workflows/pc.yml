@@ -17,30 +17,62 @@ jobs:
       SECRET: ${{ inputs.secret }}
       MINUTES: ${{ inputs.minutes }}
     steps:
-      - name: Instalar desktop
+      - name: Desktop, usuario e RDP
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y xfce4 xfce4-terminal tigervnc-standalone-server novnc websockify
+          sudo apt-get install -y xfce4 xfce4-terminal tigervnc-standalone-server xrdp
+          PASS=$(openssl rand -hex 6)
+          echo "::add-mask::$PASS"
+          echo "PASS=$PASS" >> "$GITHUB_ENV"
+          sudo useradd -m -s /bin/bash pc
+          echo "pc:$PASS" | sudo chpasswd
+          sudo usermod -aG sudo pc
+          echo startxfce4 | sudo tee /home/pc/.xsession > /dev/null
+          sudo chown pc:pc /home/pc/.xsession
+          sudo adduser xrdp ssl-cert || true
+          sudo systemctl enable --now xrdp
           mkdir -p ~/.vnc
           printf '#!/bin/sh\nstartxfce4 &\n' > ~/.vnc/xstartup
           chmod +x ~/.vnc/xstartup
           vncserver :1 -geometry 1366x768 -SecurityTypes None --I-KNOW-THIS-IS-INSECURE
-          websockify -D --web=/usr/share/novnc 6080 localhost:5901
 
-      - name: Abrir túnel
+      - name: Tunel do RDP
         run: |
-          curl -sL -o cf https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-          chmod +x cf
-          nohup ./cf tunnel --url http://localhost:6080 > cf.log 2>&1 &
+          curl -sL https://github.com/ekzhang/bore/releases/download/v0.5.1/bore-v0.5.1-x86_64-unknown-linux-musl.tar.gz | tar xz
+          nohup ./bore local 3389 --to bore.pub > bore.log 2>&1 &
           for i in $(seq 1 30); do
-            URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' cf.log | head -1)
-            [ -n "$URL" ] && break
+            PORT=$(grep -o 'bore.pub:[0-9]*' bore.log | head -1 | cut -d: -f2)
+            [ -n "$PORT" ] && break
             sleep 2
           done
-          curl -s "$SB/rest/v1/rpc/pc_ready" -H "apikey: $KEY" -H "Content-Type: application/json" \
-            -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\",\"p_url\":\"$URL\"}"
+          echo "HOST=bore.pub:$PORT" >> "$GITHUB_ENV"
 
-      - name: Manter ligado até acabar o tempo
+      - name: AnyDesk
+        continue-on-error: true
+        run: |
+          wget -qO - https://keys.anydesk.com/repos/DEB-GPG-KEY | sudo gpg --dearmor -o /usr/share/keyrings/anydesk.gpg
+          echo "deb [signed-by=/usr/share/keyrings/anydesk.gpg] http://deb.anydesk.com/ all main" | sudo tee /etc/apt/sources.list.d/anydesk.list
+          sudo apt-get update -y
+          sudo apt-get install -y anydesk
+          sudo systemctl start anydesk || true
+          DISPLAY=:1 nohup anydesk > /dev/null 2>&1 &
+          sleep 8
+          echo "$PASS" | sudo anydesk --set-password
+          for i in $(seq 1 20); do
+            AD=$(sudo anydesk --get-id 2>/dev/null | tr -d ' \n')
+            case "$AD" in ''|*[!0-9]*) AD="" ;; esac
+            [ -n "$AD" ] && break
+            sleep 3
+          done
+          echo "AD=$AD" >> "$GITHUB_ENV"
+
+      - name: Avisar que o PC esta pronto
+        run: |
+          INFO=$(printf '{"host":"%s","user":"pc","password":"%s","anydesk_id":"%s"}' "$HOST" "$PASS" "$AD")
+          curl -s "$SB/rest/v1/rpc/pc_ready" -H "apikey: $KEY" -H "Content-Type: application/json" \
+            -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\",\"p_url\":\"$HOST\",\"p_info\":$INFO}"
+
+      - name: Manter ligado ate acabar o tempo
         run: |
           END=$(( $(date +%s) + MINUTES * 60 ))
           while [ "$(date +%s)" -lt "$END" ]; do
