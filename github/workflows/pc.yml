@@ -34,7 +34,11 @@ jobs:
           echo startxfce4 | sudo tee /home/pc/.xsession > /dev/null
           sudo chown pc:pc /home/pc/.xsession
           sudo adduser xrdp ssl-cert || true
-          sudo systemctl enable --now xrdp
+          sudo systemctl enable xrdp
+          sudo systemctl restart xrdp
+          sleep 5
+          sudo systemctl status xrdp --no-pager | head -15 || true
+          sudo ss -ltn | grep 3389 || { echo "xrdp nao esta ouvindo na porta 3389"; exit 1; }
 
       - name: Tunel do RDP
         timeout-minutes: 3
