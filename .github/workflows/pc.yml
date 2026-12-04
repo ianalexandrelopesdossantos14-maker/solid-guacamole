@@ -15,58 +15,68 @@ env:
   MINUTES: ${{ inputs.minutes }}
 
 jobs:
+  # ---------------- LINUX (RealVNC Viewer) ----------------
   linux:
     if: ${{ inputs.os != 'windows' }}
     runs-on: ubuntu-latest
     timeout-minutes: 250
     steps:
-      - name: Desktop, usuario e RDP
-        timeout-minutes: 12
+      - name: Desktop e VNC
+        id: vnc
+        timeout-minutes: 10
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y xfce4 xfce4-terminal xrdp
-          PASS=$(openssl rand -hex 6)
+          sudo apt-get install -y xfce4 xfce4-terminal tigervnc-standalone-server
+          PASS=$(openssl rand -hex 4)
           echo "::add-mask::$PASS"
           echo "PASS=$PASS" >> "$GITHUB_ENV"
-          sudo useradd -m -s /bin/bash pc
-          echo "pc:$PASS" | sudo chpasswd
-          sudo usermod -aG sudo pc
-          echo startxfce4 | sudo tee /home/pc/.xsession > /dev/null
-          sudo chown pc:pc /home/pc/.xsession
-          sudo adduser xrdp ssl-cert || true
-          sudo systemctl enable xrdp
-          sudo systemctl restart xrdp
-          sleep 5
-          sudo systemctl status xrdp --no-pager | head -15 || true
-          sudo ss -ltn | grep 3389 || { echo "xrdp nao esta ouvindo na porta 3389"; exit 1; }
+          mkdir -p ~/.vnc
+          echo "$PASS" | vncpasswd -f > ~/.vnc/passwd
+          chmod 600 ~/.vnc/passwd
+          printf '#!/bin/sh\nstartxfce4 &\n' > ~/.vnc/xstartup
+          chmod +x ~/.vnc/xstartup
+          vncserver :1 -geometry 1366x768 -SecurityTypes VncAuth -rfbauth ~/.vnc/passwd
+          sleep 3
+          ss -ltn | grep 5901 || { echo "VNC nao esta ouvindo na 5901"; exit 1; }
 
-      - name: Tunel do RDP
-        timeout-minutes: 3
+      - name: Tunel
+        id: tunel
+        timeout-minutes: 4
         run: |
           curl -sL https://github.com/ekzhang/bore/releases/download/v0.5.1/bore-v0.5.1-x86_64-unknown-linux-musl.tar.gz | tar xz
-          nohup ./bore local 3389 --to bore.pub > bore.log 2>&1 &
           PORT=""
-          for i in $(seq 1 30); do
-            PORT=$(grep -o 'bore.pub:[0-9]*' bore.log | head -1 | cut -d: -f2)
+          for attempt in 1 2 3; do
+            nohup ./bore local 5901 --to bore.pub > bore.log 2>&1 &
+            BP=$!
+            for i in $(seq 1 15); do
+              PORT=$(grep -o 'bore.pub:[0-9]*' bore.log | head -1 | cut -d: -f2)
+              [ -n "$PORT" ] && break
+              sleep 2
+            done
             [ -n "$PORT" ] && break
-            sleep 2
+            kill $BP 2>/dev/null || true
+            sleep 3
           done
           cat bore.log
           [ -n "$PORT" ] || { echo "Tunel nao abriu"; exit 1; }
-          echo "HOST=bore.pub:$PORT" >> "$GITHUB_ENV"
+          IP=$(getent ahostsv4 bore.pub | awk '{print $1; exit}')
+          [ -n "$IP" ] || IP=bore.pub
+          echo "HOST=$IP:$PORT" >> "$GITHUB_ENV"
 
-      - name: Avisar que o PC esta pronto
+      - name: Avisar que esta pronto
+        id: pronto
         timeout-minutes: 1
         run: |
-          INFO=$(printf '{"host":"%s","user":"pc","password":"%s"}' "$HOST" "$PASS")
+          INFO=$(printf '{"host":"%s","password":"%s"}' "$HOST" "$PASS")
           curl -s "$SB/rest/v1/rpc/pc_ready" -H "apikey: $KEY" -H "Content-Type: application/json" \
             -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\",\"p_url\":\"$HOST\",\"p_info\":$INFO}"
 
-      - name: Manter ligado ate acabar o tempo
+      - name: Manter ligado
+        id: espera
         run: |
           END=$(( $(date +%s) + MINUTES * 60 ))
           while [ "$(date +%s)" -lt "$END" ]; do
-            S=$(curl -s "$SB/rest/v1/rpc/pc_status" -H "apikey: $KEY" -H "Content-Type: application/json" \
+            S=$(curl -s --max-time 15 "$SB/rest/v1/rpc/pc_status" -H "apikey: $KEY" -H "Content-Type: application/json" \
               -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\"}" | tr -d '"')
             echo "status: $S"
             case "$S" in apagado|expirado|erro|null) break ;; esac
@@ -75,12 +85,15 @@ jobs:
           curl -s "$SB/rest/v1/rpc/pc_end" -H "apikey: $KEY" -H "Content-Type: application/json" \
             -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\"}"
 
-      - name: Marcar como encerrado se algo falhou
+      - name: Registrar falha
         if: failure()
+        env:
+          STEPS: "vnc=${{ steps.vnc.outcome }} tunel=${{ steps.tunel.outcome }} pronto=${{ steps.pronto.outcome }} espera=${{ steps.espera.outcome }}"
         run: |
-          curl -s "$SB/rest/v1/rpc/pc_end" -H "apikey: $KEY" -H "Content-Type: application/json" \
-            -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\"}"
+          curl -s "$SB/rest/v1/rpc/pc_fail" -H "apikey: $KEY" -H "Content-Type: application/json" \
+            -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\",\"p_msg\":\"linux: $STEPS\"}"
 
+  # ---------------- WINDOWS (Windows App / RDP) ----------------
   windows:
     if: ${{ inputs.os == 'windows' }}
     runs-on: windows-latest
@@ -90,6 +103,7 @@ jobs:
         shell: pwsh
     steps:
       - name: Usuario e RDP
+        id: rdp
         timeout-minutes: 8
         run: |
           $pass = (-join ((48..57)+(65..90)+(97..122) | Get-Random -Count 12 | ForEach-Object {[char]$_})) + "aA1!"
@@ -103,28 +117,37 @@ jobs:
           Set-Service TermService -StartupType Automatic
           Start-Service TermService
 
-      - name: Tunel do RDP
-        timeout-minutes: 3
+      - name: Tunel
+        id: tunel
+        timeout-minutes: 4
         run: |
           Invoke-WebRequest https://github.com/ekzhang/bore/releases/download/v0.5.1/bore-v0.5.1-x86_64-pc-windows-msvc.zip -OutFile bore.zip
           Expand-Archive bore.zip -DestinationPath .
-          Start-Process -FilePath .\bore.exe -ArgumentList "local","3389","--to","bore.pub" -RedirectStandardOutput bore.log -RedirectStandardError bore.err -WindowStyle Hidden
           $port = ""
-          for ($i = 0; $i -lt 30; $i++) {
-            $m = Select-String -Path bore.log,bore.err -Pattern 'bore\.pub:(\d+)' -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($m) { $port = $m.Matches[0].Groups[1].Value; break }
-            Start-Sleep -Seconds 2
+          for ($a = 1; $a -le 3 -and -not $port; $a++) {
+            Remove-Item bore.log,bore.err -ErrorAction SilentlyContinue
+            $p = Start-Process -FilePath .\bore.exe -ArgumentList "local","3389","--to","bore.pub" -RedirectStandardOutput bore.log -RedirectStandardError bore.err -WindowStyle Hidden -PassThru
+            for ($i = 0; $i -lt 15; $i++) {
+              $m = Select-String -Path bore.log,bore.err -Pattern 'bore\.pub:(\d+)' -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($m) { $port = $m.Matches[0].Groups[1].Value; break }
+              Start-Sleep -Seconds 2
+            }
+            if (-not $port) { Stop-Process -Id $p.Id -ErrorAction SilentlyContinue; Start-Sleep -Seconds 3 }
           }
-          if (-not $port) { Get-Content bore.log,bore.err; throw "Tunel nao abriu" }
-          "HOST=bore.pub:$port" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if (-not $port) { Get-Content bore.log,bore.err -ErrorAction SilentlyContinue; throw "Tunel nao abriu" }
+          try { $ip = ([System.Net.Dns]::GetHostAddresses("bore.pub") | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1).IPAddressToString } catch { $ip = "bore.pub" }
+          if (-not $ip) { $ip = "bore.pub" }
+          "HOST=${ip}:$port" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Avisar que o PC esta pronto
+      - name: Avisar que esta pronto
+        id: pronto
         timeout-minutes: 1
         run: |
           $body = @{ p_id = $env:PC_ID; p_secret = $env:SECRET; p_url = $env:HOST; p_info = @{ host = $env:HOST; user = "pc"; password = $env:PASS } } | ConvertTo-Json -Depth 5
           Invoke-RestMethod -Method Post -Uri "$env:SB/rest/v1/rpc/pc_ready" -Headers @{ apikey = $env:KEY } -ContentType "application/json" -Body $body
 
-      - name: Manter ligado ate acabar o tempo
+      - name: Manter ligado
+        id: espera
         run: |
           $end = (Get-Date).AddMinutes([int]$env:MINUTES)
           $h = @{ apikey = $env:KEY }
@@ -138,11 +161,13 @@ jobs:
             if ($s -in @("apagado","expirado","erro","null")) { break }
             Start-Sleep -Seconds 20
           }
-          Invoke-RestMethod -Method Post -Uri "$env:SB/rest/v1/rpc/pc_end" -Headers $h -ContentType "application/json" -Body $b
+          try { Invoke-RestMethod -Method Post -Uri "$env:SB/rest/v1/rpc/pc_end" -Headers $h -ContentType "application/json" -Body $b } catch {}
 
-      - name: Marcar como encerrado se algo falhou
+      - name: Registrar falha
         if: failure()
+        env:
+          STEPS: "rdp=${{ steps.rdp.outcome }} tunel=${{ steps.tunel.outcome }} pronto=${{ steps.pronto.outcome }} espera=${{ steps.espera.outcome }}"
         run: |
-          $b = @{ p_id = $env:PC_ID; p_secret = $env:SECRET } | ConvertTo-Json
-          Invoke-RestMethod -Method Post -Uri "$env:SB/rest/v1/rpc/pc_end" -Headers @{ apikey = $env:KEY } -ContentType "application/json" -Body $b
+          $b = @{ p_id = $env:PC_ID; p_secret = $env:SECRET; p_msg = "windows: $env:STEPS" } | ConvertTo-Json
+          Invoke-RestMethod -Method Post -Uri "$env:SB/rest/v1/rpc/pc_fail" -Headers @{ apikey = $env:KEY } -ContentType "application/json" -Body $b
           
