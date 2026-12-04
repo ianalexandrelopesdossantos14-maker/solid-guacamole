@@ -68,7 +68,8 @@ jobs:
           while [ "$(date +%s)" -lt "$END" ]; do
             S=$(curl -s "$SB/rest/v1/rpc/pc_status" -H "apikey: $KEY" -H "Content-Type: application/json" \
               -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\"}" | tr -d '"')
-            [ "$S" = "ativo" ] || [ "$S" = "iniciando" ] || break
+            echo "status: $S"
+            case "$S" in apagado|expirado|erro|null) break ;; esac
             sleep 20
           done
           curl -s "$SB/rest/v1/rpc/pc_end" -H "apikey: $KEY" -H "Content-Type: application/json" \
@@ -129,8 +130,12 @@ jobs:
           $h = @{ apikey = $env:KEY }
           $b = @{ p_id = $env:PC_ID; p_secret = $env:SECRET } | ConvertTo-Json
           while ((Get-Date) -lt $end) {
-            $s = Invoke-RestMethod -Method Post -Uri "$env:SB/rest/v1/rpc/pc_status" -Headers $h -ContentType "application/json" -Body $b
-            if ($s -ne "ativo" -and $s -ne "iniciando") { break }
+            try {
+              $r = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$env:SB/rest/v1/rpc/pc_status" -Headers $h -ContentType "application/json" -Body $b
+              $s = $r.Content.Trim().Trim('"')
+            } catch { $s = "falha-de-rede"; Write-Host "falha ao consultar: $_" }
+            Write-Host "status: $s"
+            if ($s -in @("apagado","expirado","erro","null")) { break }
             Start-Sleep -Seconds 20
           }
           Invoke-RestMethod -Method Post -Uri "$env:SB/rest/v1/rpc/pc_end" -Headers $h -ContentType "application/json" -Body $b
