@@ -248,6 +248,10 @@ jobs:
             $t = (("$t" -replace '[^\x20-\x7E]', ' ') -replace '\s+', ' ' -replace '["\\]', '').Trim()
             if ($t.Length -gt $n) { return $t.Substring(0, $n) } else { return $t }
           }
+          function Tail($t, $n) {
+            $t = (("$t" -replace '[^\x20-\x7E]', ' ') -replace '\s+', ' ' -replace '["\\]', '').Trim()
+            if ($t.Length -gt $n) { return $t.Substring($t.Length - $n) } else { return $t }
+          }
           function Test-Rdp($h, $p) {
             try {
               $c = New-Object System.Net.Sockets.TcpClient
@@ -281,6 +285,11 @@ jobs:
             Stage "RDP local"
             if (-not (Test-Rdp "127.0.0.1" 3389)) { throw "3389 local nao respondeu como RDP" }
             Stage ("ssh: " + (Short ((ssh -V 2>&1) | Out-String) 60))
+            $key = Join-Path $env:RUNNER_TEMP 'pinggy_key'
+            Remove-Item $key,"$key.pub" -ErrorAction SilentlyContinue
+            Start-Process -FilePath ssh-keygen -ArgumentList '-t','ed25519','-N','""','-f',$key,'-q' -Wait -NoNewWindow
+            if (-not (Test-Path $key)) { throw "ssh-keygen nao gerou a chave" }
+            Stage "chave ssh gerada"
 
             $ok = $false; $ip = ""; $tp = ""
             foreach ($prov in @('api:a.pinggy.io', 'api:free.pinggy.io', 'shell:a.pinggy.io', 'shell:free.pinggy.io')) {
@@ -289,7 +298,7 @@ jobs:
               Stage "tunel: $prov"
               Get-Process ssh -ErrorAction SilentlyContinue | Stop-Process -Force
               Remove-Item t.out,t.err -ErrorAction SilentlyContinue
-              $ssho = '-o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ServerAliveInterval=30 -o ConnectTimeout=15'
+              $ssho = "-v -o BatchMode=yes -o IdentitiesOnly=yes -i `"$key`" -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ServerAliveInterval=30 -o ConnectTimeout=15"
               if ($mode -eq 'api') { $cmd = "ssh -p 443 $ssho -N -L4300:localhost:4300 -R0:localhost:3389 tcp@$h < NUL > t.out 2> t.err" }
               else { $cmd = "ssh -p 443 $ssho -R0:localhost:3389 tcp@$h < NUL > t.out 2> t.err" }
               try { $null = Start-Process -FilePath cmd.exe -ArgumentList '/c', $cmd -WorkingDirectory (Get-Location).Path -WindowStyle Hidden }
@@ -303,7 +312,7 @@ jobs:
               }
               if (-not $r) {
                 $alive = @(Get-Process ssh -ErrorAction SilentlyContinue).Count
-                Stage ("$prov sem URL | ssh vivo=$alive | out=[" + (Short (Clean 't.out') 80) + "] err=[" + (Short (Clean 't.err') 70) + "] api=[" + (Short $extra 80) + "]")
+                Stage ("$prov sem URL | ssh vivo=$alive | out=[" + (Tail (Clean 't.out') 60) + "] err=[" + (Tail (Clean 't.err') 190) + "] api=[" + (Short $extra 80) + "]")
                 continue
               }
               $th = $r[0]; $tp = $r[1]
@@ -359,7 +368,7 @@ jobs:
           if (Test-Path $diag) { $d = (Get-Content $diag -Tail 14) -join ' | ' }
           if ($env:PASS) { $d = $d.Replace($env:PASS, '***') }
           $d = ($d -replace '[^\x20-\x7E]', ' ') -replace '["\\]', ''
-          if ($d.Length -gt 900) { $d = $d.Substring($d.Length - 900) }
+          if ($d.Length -gt 1500) { $d = $d.Substring($d.Length - 1500) }
           $b = @{ p_id = $env:PC_ID; p_secret = $env:SECRET; p_msg = "windows: $env:STEPS :: $d" } | ConvertTo-Json
           Invoke-RestMethod -Method Post -Uri "$env:SB/rest/v1/rpc/pc_fail" -Headers @{ apikey = $env:KEY } -ContentType "application/json" -Body $b
           
