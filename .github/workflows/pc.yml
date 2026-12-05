@@ -85,45 +85,62 @@ jobs:
 
       - name: Abrir tunel e testar acesso externo
         id: tunel
-        timeout-minutes: 5
+        timeout-minutes: 8
         run: |
           source /tmp/lib.sh
-          stage "download bore"
-          curl -fsSL -o bore.tgz https://github.com/ekzhang/bore/releases/download/v0.5.1/bore-v0.5.1-x86_64-unknown-linux-musl.tar.gz \
-            || fail "download do bore falhou"
-          tar xzf bore.tgz || fail "bore.tgz invalido"
-          OK=0; PORT=""; IP=""
-          for attempt in 1 2 3; do
-            pkill -x bore 2>/dev/null || true
-            rm -f bore.log
-            nohup ./bore local 5901 --to bore.pub > bore.log 2>&1 &
-            PORT=""
-            for i in $(seq 1 15); do
-              PORT=$(sed 's/\x1b\[[0-9;]*m//g' bore.log | grep -o 'listening at bore.pub:[0-9]*' | head -1 | grep -o '[0-9]*$') || true
-              [ -n "$PORT" ] && break
-              sleep 2
-            done
-            if [ -z "$PORT" ]; then stage "tentativa $attempt: sem porta do bore.pub"; continue; fi
-            IP=$(getent ahostsv4 bore.pub | awk '{print $1; exit}')
-            [ -n "$IP" ] || IP=bore.pub
-            for i in $(seq 1 8); do
-              B=$(timeout 5 bash -c "exec 3<>/dev/tcp/$IP/$PORT; head -c 11 <&3" 2>/dev/null || true)
-              case "$B" in RFB*) OK=1; break ;; esac
+          LOCAL=5901
+          clean() { sed 's/\x1b\[[0-9;]*m//g' "$1" 2>/dev/null || true; }
+          parse() { clean "$1" | grep -oE 'listening at [a-z0-9.-]+:[0-9]+|tcp://[a-z0-9.-]+:[0-9]+|from serveo\.net:[0-9]+' | head -1 | sed -E 's#^(listening at |tcp://|from )##' || true; }
+          check() {
+            for i in $(seq 1 6); do
+              B=$(timeout 5 bash -c "exec 3<>/dev/tcp/$1/$2; head -c 11 <&3" 2>/dev/null || true)
+              case "$B" in RFB*) return 0 ;; esac
               sleep 3
             done
-            [ "$OK" = 1 ] && break
-            stage "tentativa $attempt: tunel aberto mas sem resposta VNC"
+            return 1
+          }
+          SSHO="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -o ConnectTimeout=15"
+          stage "download bore"
+          curl -fsSL -o bore.tgz https://github.com/ekzhang/bore/releases/download/v0.5.1/bore-v0.5.1-x86_64-unknown-linux-musl.tar.gz || stage "bore indisponivel para download"
+          tar xzf bore.tgz 2>/dev/null || true
+          OK=0; VIA=""; IP=""; TP=""
+          for prov in bore pinggy:a.pinggy.io pinggy:free.pinggy.io serveo; do
+            stage "tunel: $prov"
+            pkill -x bore 2>/dev/null || true
+            pkill -f 'ssh .*-R' 2>/dev/null || true
+            rm -f t.log
+            case "$prov" in
+              bore)     nohup ./bore local $LOCAL --to bore.pub > t.log 2>&1 & ;;
+              pinggy:*) nohup ssh -p 443 $SSHO -R0:localhost:$LOCAL "tcp@${prov#pinggy:}" < /dev/null > t.log 2>&1 & ;;
+              serveo)   nohup ssh $SSHO -R 0:localhost:$LOCAL serveo.net < /dev/null > t.log 2>&1 & ;;
+            esac
+            P=""
+            for i in $(seq 1 12); do
+              P=$(parse t.log)
+              [ -n "$P" ] && break
+              sleep 2
+            done
+            if [ -z "$P" ]; then
+              stage "$prov sem porta: $(clean t.log | tail -n 2 | tr '\n"\\' '   ' | cut -c1-110)"
+              continue
+            fi
+            TH=${P%:*}; TP=${P##*:}
+            IP=$(getent ahostsv4 "$TH" | awk '{print $1; exit}')
+            [ -n "$IP" ] || IP=$TH
+            if check "$IP" "$TP"; then OK=1; VIA=${prov%%:*}; break; fi
+            stage "$prov abriu a porta mas o VNC nao respondeu"
           done
-          [ "$OK" = 1 ] || { sed 's/\x1b\[[0-9;]*m//g' bore.log | tail -n 3 | tee -a "$D"; fail "tunel bore.pub nao entregou o VNC (porta=$PORT)"; }
-          echo "HOST=$IP:$PORT" >> "$GITHUB_ENV"
-          stage "tunel verificado"
+          [ "$OK" = 1 ] || fail "nenhum tunel funcionou (bore, pinggy e serveo)"
+          echo "HOST=$IP:$TP" >> "$GITHUB_ENV"
+          echo "VIA=$VIA" >> "$GITHUB_ENV"
+          stage "tunel verificado via $VIA"
 
       - name: Avisar que esta pronto
         id: pronto
         timeout-minutes: 1
         run: |
           source /tmp/lib.sh
-          INFO=$(printf '{"host":"%s","password":"%s"}' "$HOST" "$PASS")
+          INFO=$(printf '{"host":"%s","password":"%s","via":"%s"}' "$HOST" "$PASS" "$VIA")
           R=$(curl -s -o /dev/null -w '%{http_code}' "$SB/rest/v1/rpc/pc_ready" -H "apikey: $KEY" -H "Content-Type: application/json" \
             -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\",\"p_url\":\"$HOST\",\"p_info\":$INFO}")
           [ "$R" = "204" ] || [ "$R" = "200" ] || fail "Supabase respondeu HTTP $R ao avisar"
@@ -147,7 +164,7 @@ jobs:
         env:
           STEPS: "pacotes=${{ steps.pacotes.outcome }} vnc=${{ steps.vnc.outcome }} tunel=${{ steps.tunel.outcome }} pronto=${{ steps.pronto.outcome }} espera=${{ steps.espera.outcome }}"
         run: |
-          DIAG=$(tail -n 6 /tmp/pc-diag.log 2>/dev/null | tr '\n' '|' | tr -cd '[:print:]' | tr -d '"\\' | cut -c1-300)
+          DIAG=$(tail -n 10 /tmp/pc-diag.log 2>/dev/null | tr '\n' '|' | tr -cd '[:print:]' | tr -d '"\\' | cut -c1-480)
           [ -n "$PASS" ] && DIAG=${DIAG//$PASS/***}
           curl -s "$SB/rest/v1/rpc/pc_fail" -H "apikey: $KEY" -H "Content-Type: application/json" \
             -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\",\"p_msg\":\"linux: $STEPS :: $DIAG\"}"
@@ -222,7 +239,7 @@ jobs:
 
       - name: Abrir tunel e testar acesso externo
         id: tunel
-        timeout-minutes: 5
+        timeout-minutes: 8
         run: |
           $ErrorActionPreference = 'Stop'
           $diag = Join-Path $env:RUNNER_TEMP 'pc-diag.txt'
@@ -241,39 +258,64 @@ jobs:
               return ($n -ge 1 -and $buf[0] -eq 3)
             } catch { return $false }
           }
+          function Clean($f) {
+            if (-not (Test-Path $f)) { return '' }
+            $c = Get-Content $f -Raw
+            if (-not $c) { return '' }
+            return ($c -replace '\x1b\[[0-9;]*m', '')
+          }
+          function Parse-Tunnel {
+            $t = (Clean 't.out') + (Clean 't.err')
+            $m = [regex]::Match($t, 'listening at ([a-z0-9.-]+):(\d+)|tcp://([a-z0-9.-]+):(\d+)|from serveo\.net:(\d+)')
+            if (-not $m.Success) { return $null }
+            if ($m.Groups[1].Success) { return @($m.Groups[1].Value, $m.Groups[2].Value) }
+            if ($m.Groups[3].Success) { return @($m.Groups[3].Value, $m.Groups[4].Value) }
+            return @('serveo.net', $m.Groups[5].Value)
+          }
           try {
             Stage "RDP local"
             if (-not (Test-Rdp "127.0.0.1" 3389)) { throw "3389 local nao respondeu como RDP" }
 
             Stage "download bore"
-            Invoke-WebRequest https://github.com/ekzhang/bore/releases/download/v0.5.1/bore-v0.5.1-x86_64-pc-windows-msvc.zip -OutFile bore.zip
-            Expand-Archive bore.zip -DestinationPath . -Force
+            try {
+              Invoke-WebRequest https://github.com/ekzhang/bore/releases/download/v0.5.1/bore-v0.5.1-x86_64-pc-windows-msvc.zip -OutFile bore.zip
+              Expand-Archive bore.zip -DestinationPath . -Force
+            } catch { Stage "bore indisponivel para download" }
 
-            $port = ""; $ip = ""; $ok = $false
-            for ($a = 1; $a -le 3 -and -not $ok; $a++) {
-              Get-Process bore -ErrorAction SilentlyContinue | Stop-Process -Force
-              Remove-Item bore.log,bore.err -ErrorAction SilentlyContinue
-              $null = Start-Process -FilePath .\bore.exe -ArgumentList "local","3389","--to","bore.pub" -RedirectStandardOutput bore.log -RedirectStandardError bore.err -WindowStyle Hidden -PassThru
-              $port = ""
-              for ($i = 0; $i -lt 15; $i++) {
-                $m = Select-String -Path bore.log,bore.err -Pattern 'listening at bore\.pub:(\d+)' -ErrorAction SilentlyContinue | Select-Object -First 1
-                if ($m) { $port = $m.Matches[0].Groups[1].Value; break }
-                Start-Sleep -Seconds 2
+            $ok = $false; $ip = ""; $tp = ""; $via = ""
+            foreach ($prov in @('bore', 'pinggy:a.pinggy.io', 'pinggy:free.pinggy.io', 'serveo')) {
+              if ($ok) { break }
+              Stage "tunel: $prov"
+              Get-Process bore,ssh -ErrorAction SilentlyContinue | Stop-Process -Force
+              Remove-Item t.out,t.err -ErrorAction SilentlyContinue
+              try {
+                $redir = @{ RedirectStandardOutput = 't.out'; RedirectStandardError = 't.err'; WindowStyle = 'Hidden' }
+                $ssho = @('-o','StrictHostKeyChecking=no','-o','UserKnownHostsFile=NUL','-o','ServerAliveInterval=30','-o','ConnectTimeout=15')
+                if ($prov -eq 'bore') { $null = Start-Process -FilePath .\bore.exe -ArgumentList 'local','3389','--to','bore.pub' @redir }
+                elseif ($prov -like 'pinggy:*') { $null = Start-Process -FilePath ssh -ArgumentList (@('-p','443') + $ssho + @('-R0:localhost:3389', ('tcp@' + $prov.Split(':')[1]))) @redir }
+                else { $null = Start-Process -FilePath ssh -ArgumentList ($ssho + @('-R','0:localhost:3389','serveo.net')) @redir }
+              } catch { Stage "$prov nao iniciou: $($_.Exception.Message)"; continue }
+
+              $r = $null
+              for ($i = 0; $i -lt 12 -and -not $r; $i++) { $r = Parse-Tunnel; if (-not $r) { Start-Sleep -Seconds 2 } }
+              if (-not $r) {
+                $tail = ((Clean 't.out') + (Clean 't.err')) -replace '\s+', ' ' -replace '["\\]', ''
+                if ($tail.Length -gt 110) { $tail = $tail.Substring($tail.Length - 110) }
+                Stage "$prov sem porta: $tail"
+                continue
               }
-              if (-not $port) { Stage "tentativa ${a}: sem porta do bore.pub"; continue }
-              try { $ip = ([System.Net.Dns]::GetHostAddresses("bore.pub") | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1).IPAddressToString } catch { $ip = "" }
-              if (-not $ip) { $ip = "bore.pub" }
-              for ($i = 0; $i -lt 8 -and -not $ok; $i++) {
-                if (Test-Rdp $ip $port) { $ok = $true } else { Start-Sleep -Seconds 3 }
+              $th = $r[0]; $tp = $r[1]
+              try { $ip = ([System.Net.Dns]::GetHostAddresses($th) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1).IPAddressToString } catch { $ip = "" }
+              if (-not $ip) { $ip = $th }
+              for ($i = 0; $i -lt 6 -and -not $ok; $i++) {
+                if (Test-Rdp $ip $tp) { $ok = $true; $via = $prov.Split(':')[0] } else { Start-Sleep -Seconds 3 }
               }
-              if (-not $ok) { Stage "tentativa ${a}: tunel aberto mas sem resposta RDP" }
+              if (-not $ok) { Stage "$prov abriu a porta mas o RDP nao respondeu" }
             }
-            if (-not $ok) {
-              Get-Content bore.log,bore.err -Tail 3 -ErrorAction SilentlyContinue | ForEach-Object { Stage ("bore: " + $_) }
-              throw "tunel bore.pub nao entregou o RDP (porta=$port)"
-            }
-            "HOST=${ip}:$port" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            Stage "tunel verificado"
+            if (-not $ok) { throw "nenhum tunel funcionou (bore, pinggy e serveo)" }
+            "HOST=${ip}:$tp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "VIA=$via" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Stage "tunel verificado via $via"
           } catch {
             Add-Content -Path $diag -Value ("ERRO: " + $_.Exception.Message)
             Write-Host ("ERRO: " + $_.Exception.Message)
@@ -284,7 +326,7 @@ jobs:
         id: pronto
         timeout-minutes: 1
         run: |
-          $body = @{ p_id = $env:PC_ID; p_secret = $env:SECRET; p_url = $env:HOST; p_info = @{ host = $env:HOST; user = "pc"; password = $env:PASS } } | ConvertTo-Json -Depth 5
+          $body = @{ p_id = $env:PC_ID; p_secret = $env:SECRET; p_url = $env:HOST; p_info = @{ host = $env:HOST; user = "pc"; password = $env:PASS; via = $env:VIA } } | ConvertTo-Json -Depth 5
           $r = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$env:SB/rest/v1/rpc/pc_ready" -Headers @{ apikey = $env:KEY } -ContentType "application/json" -Body $body
           if ($r.StatusCode -ne 200 -and $r.StatusCode -ne 204) { throw "Supabase respondeu HTTP $($r.StatusCode)" }
 
@@ -312,10 +354,10 @@ jobs:
         run: |
           $diag = Join-Path $env:RUNNER_TEMP 'pc-diag.txt'
           $d = ""
-          if (Test-Path $diag) { $d = (Get-Content $diag -Tail 6) -join ' | ' }
+          if (Test-Path $diag) { $d = (Get-Content $diag -Tail 10) -join ' | ' }
           if ($env:PASS) { $d = $d.Replace($env:PASS, '***') }
           $d = ($d -replace '[^\x20-\x7E]', ' ') -replace '["\\]', ''
-          if ($d.Length -gt 300) { $d = $d.Substring($d.Length - 300) }
+          if ($d.Length -gt 480) { $d = $d.Substring($d.Length - 480) }
           $b = @{ p_id = $env:PC_ID; p_secret = $env:SECRET; p_msg = "windows: $env:STEPS :: $d" } | ConvertTo-Json
           Invoke-RestMethod -Method Post -Uri "$env:SB/rest/v1/rpc/pc_fail" -Headers @{ apikey = $env:KEY } -ContentType "application/json" -Body $b
           
