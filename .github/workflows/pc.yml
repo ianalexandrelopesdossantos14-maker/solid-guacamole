@@ -27,6 +27,7 @@ jobs:
           D=/tmp/pc-diag.log
           stage() { echo "etapa: $1" | tee -a "$D"; }
           fail()  { echo "ERRO: $1" | tee -a "$D"; exit 1; }
+          trap 'echo "ERRO: comando falhou na linha $LINENO: $BASH_COMMAND" >> "$D"' ERR
           LIB
 
       - name: Instalar desktop e VNC
@@ -98,7 +99,7 @@ jobs:
             nohup ./bore local 5901 --to bore.pub > bore.log 2>&1 &
             PORT=""
             for i in $(seq 1 15); do
-              PORT=$(sed 's/\x1b\[[0-9;]*m//g' bore.log | grep -o 'listening at bore.pub:[0-9]*' | head -1 | grep -o '[0-9]*$')
+              PORT=$(sed 's/\x1b\[[0-9;]*m//g' bore.log | grep -o 'listening at bore.pub:[0-9]*' | head -1 | grep -o '[0-9]*$') || true
               [ -n "$PORT" ] && break
               sleep 2
             done
@@ -178,8 +179,18 @@ jobs:
             $sec = ConvertTo-SecureString $pass -AsPlainText -Force
             if (Get-LocalUser -Name pc -ErrorAction SilentlyContinue) { Set-LocalUser -Name pc -Password $sec }
             else { New-LocalUser -Name pc -Password $sec -PasswordNeverExpires | Out-Null }
-            Get-LocalGroup -SID S-1-5-32-544 | Add-LocalGroupMember -Member pc -ErrorAction SilentlyContinue
-            Get-LocalGroup -SID S-1-5-32-555 | Add-LocalGroupMember -Member pc -ErrorAction SilentlyContinue
+            Stage "grupos"
+            foreach ($sid in 'S-1-5-32-544','S-1-5-32-555') {
+              try { Add-LocalGroupMember -SID $sid -Member pc -ErrorAction Stop }
+              catch {
+                $gname = (New-Object System.Security.Principal.SecurityIdentifier $sid).Translate([System.Security.Principal.NTAccount]).Value.Split('\')[-1]
+                $null = net localgroup "$gname" pc /add
+              }
+            }
+            foreach ($sid in 'S-1-5-32-544','S-1-5-32-555') {
+              $m = Get-LocalGroupMember -SID $sid -ErrorAction Stop | Where-Object { $_.Name -like '*\pc' }
+              if (-not $m) { throw "usuario pc nao entrou no grupo $sid" }
+            }
 
             Stage "registro RDP"
             Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0 -Force
