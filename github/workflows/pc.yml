@@ -104,7 +104,7 @@ jobs:
           curl -fsSL -o bore.tgz https://github.com/ekzhang/bore/releases/download/v0.5.1/bore-v0.5.1-x86_64-unknown-linux-musl.tar.gz || stage "bore indisponivel para download"
           tar xzf bore.tgz 2>/dev/null || true
           OK=0; VIA=""; IP=""; TP=""
-          for prov in bore pinggy:a.pinggy.io pinggy:free.pinggy.io serveo; do
+          for prov in bore pinggy:a.pinggy.io pinggy:free.pinggy.io; do
             stage "tunel: $prov"
             pkill -x bore 2>/dev/null || true
             pkill -f 'ssh .*-R' 2>/dev/null || true
@@ -130,7 +130,7 @@ jobs:
             if check "$IP" "$TP"; then OK=1; VIA=${prov%%:*}; break; fi
             stage "$prov abriu a porta mas o VNC nao respondeu"
           done
-          [ "$OK" = 1 ] || fail "nenhum tunel funcionou (bore, pinggy e serveo)"
+          [ "$OK" = 1 ] || fail "nenhum tunel funcionou (bore e pinggy)"
           echo "HOST=$IP:$TP" >> "$GITHUB_ENV"
           echo "VIA=$VIA" >> "$GITHUB_ENV"
           stage "tunel verificado via $VIA"
@@ -283,17 +283,16 @@ jobs:
             } catch { Stage "bore indisponivel para download" }
 
             $ok = $false; $ip = ""; $tp = ""; $via = ""
-            foreach ($prov in @('bore', 'pinggy:a.pinggy.io', 'pinggy:free.pinggy.io', 'serveo')) {
+            foreach ($prov in @('pinggy:a.pinggy.io', 'pinggy:free.pinggy.io', 'bore')) {
               if ($ok) { break }
               Stage "tunel: $prov"
               Get-Process bore,ssh -ErrorAction SilentlyContinue | Stop-Process -Force
               Remove-Item t.out,t.err -ErrorAction SilentlyContinue
               try {
-                $redir = @{ RedirectStandardOutput = 't.out'; RedirectStandardError = 't.err'; WindowStyle = 'Hidden' }
-                $ssho = @('-o','StrictHostKeyChecking=no','-o','UserKnownHostsFile=NUL','-o','ServerAliveInterval=30','-o','ConnectTimeout=15')
-                if ($prov -eq 'bore') { $null = Start-Process -FilePath .\bore.exe -ArgumentList 'local','3389','--to','bore.pub' @redir }
-                elseif ($prov -like 'pinggy:*') { $null = Start-Process -FilePath ssh -ArgumentList (@('-p','443') + $ssho + @('-R0:localhost:3389', ('tcp@' + $prov.Split(':')[1]))) @redir }
-                else { $null = Start-Process -FilePath ssh -ArgumentList ($ssho + @('-R','0:localhost:3389','serveo.net')) @redir }
+                $ssho = '-o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ServerAliveInterval=30 -o ConnectTimeout=15'
+                if ($prov -eq 'bore') { $cmd = '.\bore.exe local 3389 --to bore.pub < NUL > t.out 2> t.err' }
+                else { $cmd = "ssh -p 443 $ssho -R0:localhost:3389 tcp@$($prov.Split(':')[1]) < NUL > t.out 2> t.err" }
+                $null = Start-Process -FilePath cmd.exe -ArgumentList '/c', $cmd -WorkingDirectory (Get-Location).Path -WindowStyle Hidden
               } catch { Stage "$prov nao iniciou: $($_.Exception.Message)"; continue }
 
               $r = $null
@@ -312,7 +311,7 @@ jobs:
               }
               if (-not $ok) { Stage "$prov abriu a porta mas o RDP nao respondeu" }
             }
-            if (-not $ok) { throw "nenhum tunel funcionou (bore, pinggy e serveo)" }
+            if (-not $ok) { throw "nenhum tunel funcionou (bore e pinggy)" }
             "HOST=${ip}:$tp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
             "VIA=$via" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
             Stage "tunel verificado via $via"
