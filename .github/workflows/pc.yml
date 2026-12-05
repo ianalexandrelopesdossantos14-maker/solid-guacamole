@@ -239,11 +239,15 @@ jobs:
 
       - name: Abrir tunel e testar acesso externo
         id: tunel
-        timeout-minutes: 8
+        timeout-minutes: 12
         run: |
           $ErrorActionPreference = 'Stop'
           $diag = Join-Path $env:RUNNER_TEMP 'pc-diag.txt'
           function Stage($n) { Add-Content -Path $diag -Value "etapa: $n"; Write-Host "etapa: $n" }
+          function Short($t, $n) {
+            $t = (("$t" -replace '[^\x20-\x7E]', ' ') -replace '\s+', ' ' -replace '["\\]', '').Trim()
+            if ($t.Length -gt $n) { return $t.Substring(0, $n) } else { return $t }
+          }
           function Test-Rdp($h, $p) {
             try {
               $c = New-Object System.Net.Sockets.TcpClient
@@ -262,59 +266,58 @@ jobs:
             if (-not (Test-Path $f)) { return '' }
             $c = Get-Content $f -Raw
             if (-not $c) { return '' }
-            return ($c -replace '\x1b\[[0-9;]*m', '')
+            return ($c -replace '\x1b\[[0-9;]*[A-Za-z]', '')
           }
-          function Parse-Tunnel {
-            $t = (Clean 't.out') + (Clean 't.err')
-            $m = [regex]::Match($t, 'listening at ([a-z0-9.-]+):(\d+)|tcp://([a-z0-9.-]+):(\d+)|from serveo\.net:(\d+)')
-            if (-not $m.Success) { return $null }
-            if ($m.Groups[1].Success) { return @($m.Groups[1].Value, $m.Groups[2].Value) }
-            if ($m.Groups[3].Success) { return @($m.Groups[3].Value, $m.Groups[4].Value) }
-            return @('serveo.net', $m.Groups[5].Value)
+          function Api-Text {
+            try { return (Invoke-WebRequest -UseBasicParsing -TimeoutSec 3 -Uri 'http://127.0.0.1:4300/urls').Content } catch { return '' }
+          }
+          function Parse-Tunnel($extra) {
+            $t = (Clean 't.out') + (Clean 't.err') + $extra
+            $m = [regex]::Match($t, 'tcp://([a-zA-Z0-9.-]+):(\d+)')
+            if ($m.Success) { return @($m.Groups[1].Value.ToLower(), $m.Groups[2].Value) }
+            return $null
           }
           try {
             Stage "RDP local"
             if (-not (Test-Rdp "127.0.0.1" 3389)) { throw "3389 local nao respondeu como RDP" }
+            Stage ("ssh: " + (Short ((ssh -V 2>&1) | Out-String) 60))
 
-            Stage "download bore"
-            try {
-              Invoke-WebRequest https://github.com/ekzhang/bore/releases/download/v0.5.1/bore-v0.5.1-x86_64-pc-windows-msvc.zip -OutFile bore.zip
-              Expand-Archive bore.zip -DestinationPath . -Force
-            } catch { Stage "bore indisponivel para download" }
-
-            $ok = $false; $ip = ""; $tp = ""; $via = ""
-            foreach ($prov in @('pinggy:a.pinggy.io', 'pinggy:free.pinggy.io', 'bore')) {
+            $ok = $false; $ip = ""; $tp = ""
+            foreach ($prov in @('api:a.pinggy.io', 'api:free.pinggy.io', 'shell:a.pinggy.io', 'shell:free.pinggy.io')) {
               if ($ok) { break }
+              $mode, $h = $prov.Split(':')
               Stage "tunel: $prov"
-              Get-Process bore,ssh -ErrorAction SilentlyContinue | Stop-Process -Force
+              Get-Process ssh -ErrorAction SilentlyContinue | Stop-Process -Force
               Remove-Item t.out,t.err -ErrorAction SilentlyContinue
-              try {
-                $ssho = '-o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ServerAliveInterval=30 -o ConnectTimeout=15'
-                if ($prov -eq 'bore') { $cmd = '.\bore.exe local 3389 --to bore.pub < NUL > t.out 2> t.err' }
-                else { $cmd = "ssh -p 443 $ssho -R0:localhost:3389 tcp@$($prov.Split(':')[1]) < NUL > t.out 2> t.err" }
-                $null = Start-Process -FilePath cmd.exe -ArgumentList '/c', $cmd -WorkingDirectory (Get-Location).Path -WindowStyle Hidden
-              } catch { Stage "$prov nao iniciou: $($_.Exception.Message)"; continue }
+              $ssho = '-o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ServerAliveInterval=30 -o ConnectTimeout=15'
+              if ($mode -eq 'api') { $cmd = "ssh -p 443 $ssho -N -L4300:localhost:4300 -R0:localhost:3389 tcp@$h < NUL > t.out 2> t.err" }
+              else { $cmd = "ssh -p 443 $ssho -R0:localhost:3389 tcp@$h < NUL > t.out 2> t.err" }
+              try { $null = Start-Process -FilePath cmd.exe -ArgumentList '/c', $cmd -WorkingDirectory (Get-Location).Path -WindowStyle Hidden }
+              catch { Stage "$prov nao iniciou: $($_.Exception.Message)"; continue }
 
-              $r = $null
-              for ($i = 0; $i -lt 12 -and -not $r; $i++) { $r = Parse-Tunnel; if (-not $r) { Start-Sleep -Seconds 2 } }
+              $r = $null; $extra = ''
+              for ($i = 0; $i -lt 12 -and -not $r; $i++) {
+                if ($mode -eq 'api') { $extra = Api-Text }
+                $r = Parse-Tunnel $extra
+                if (-not $r) { Start-Sleep -Seconds 2 }
+              }
               if (-not $r) {
-                $tail = ((Clean 't.out') + (Clean 't.err')) -replace '\s+', ' ' -replace '["\\]', ''
-                if ($tail.Length -gt 110) { $tail = $tail.Substring($tail.Length - 110) }
-                Stage "$prov sem porta: $tail"
+                $alive = @(Get-Process ssh -ErrorAction SilentlyContinue).Count
+                Stage ("$prov sem URL | ssh vivo=$alive | out=[" + (Short (Clean 't.out') 80) + "] err=[" + (Short (Clean 't.err') 70) + "] api=[" + (Short $extra 80) + "]")
                 continue
               }
               $th = $r[0]; $tp = $r[1]
               try { $ip = ([System.Net.Dns]::GetHostAddresses($th) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1).IPAddressToString } catch { $ip = "" }
               if (-not $ip) { $ip = $th }
               for ($i = 0; $i -lt 6 -and -not $ok; $i++) {
-                if (Test-Rdp $ip $tp) { $ok = $true; $via = $prov.Split(':')[0] } else { Start-Sleep -Seconds 3 }
+                if (Test-Rdp $ip $tp) { $ok = $true } else { Start-Sleep -Seconds 3 }
               }
-              if (-not $ok) { Stage "$prov abriu a porta mas o RDP nao respondeu" }
+              if (-not $ok) { Stage "$prov abriu $th`:$tp mas o RDP nao respondeu" }
             }
-            if (-not $ok) { throw "nenhum tunel funcionou (bore e pinggy)" }
+            if (-not $ok) { throw "nenhum tunel funcionou (pinggy)" }
             "HOST=${ip}:$tp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            "VIA=$via" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            Stage "tunel verificado via $via"
+            "VIA=pinggy" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Stage "tunel verificado via pinggy"
           } catch {
             Add-Content -Path $diag -Value ("ERRO: " + $_.Exception.Message)
             Write-Host ("ERRO: " + $_.Exception.Message)
@@ -353,10 +356,10 @@ jobs:
         run: |
           $diag = Join-Path $env:RUNNER_TEMP 'pc-diag.txt'
           $d = ""
-          if (Test-Path $diag) { $d = (Get-Content $diag -Tail 10) -join ' | ' }
+          if (Test-Path $diag) { $d = (Get-Content $diag -Tail 14) -join ' | ' }
           if ($env:PASS) { $d = $d.Replace($env:PASS, '***') }
           $d = ($d -replace '[^\x20-\x7E]', ' ') -replace '["\\]', ''
-          if ($d.Length -gt 480) { $d = $d.Substring($d.Length - 480) }
+          if ($d.Length -gt 900) { $d = $d.Substring($d.Length - 900) }
           $b = @{ p_id = $env:PC_ID; p_secret = $env:SECRET; p_msg = "windows: $env:STEPS :: $d" } | ConvertTo-Json
           Invoke-RestMethod -Method Post -Uri "$env:SB/rest/v1/rpc/pc_fail" -Headers @{ apikey = $env:KEY } -ContentType "application/json" -Body $b
           
