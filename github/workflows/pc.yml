@@ -98,7 +98,7 @@ jobs:
             nohup ./bore local 5901 --to bore.pub > bore.log 2>&1 &
             PORT=""
             for i in $(seq 1 15); do
-              PORT=$(grep -o 'bore.pub:[0-9]*' bore.log | head -1 | cut -d: -f2)
+              PORT=$(sed 's/\x1b\[[0-9;]*m//g' bore.log | grep -o 'listening at bore.pub:[0-9]*' | head -1 | grep -o '[0-9]*$')
               [ -n "$PORT" ] && break
               sleep 2
             done
@@ -113,7 +113,7 @@ jobs:
             [ "$OK" = 1 ] && break
             stage "tentativa $attempt: tunel aberto mas sem resposta VNC"
           done
-          [ "$OK" = 1 ] || fail "tunel bore.pub nao entregou o VNC (porta=$PORT)"
+          [ "$OK" = 1 ] || { sed 's/\x1b\[[0-9;]*m//g' bore.log | tail -n 3 | tee -a "$D"; fail "tunel bore.pub nao entregou o VNC (porta=$PORT)"; }
           echo "HOST=$IP:$PORT" >> "$GITHUB_ENV"
           stage "tunel verificado"
 
@@ -146,7 +146,7 @@ jobs:
         env:
           STEPS: "pacotes=${{ steps.pacotes.outcome }} vnc=${{ steps.vnc.outcome }} tunel=${{ steps.tunel.outcome }} pronto=${{ steps.pronto.outcome }} espera=${{ steps.espera.outcome }}"
         run: |
-          DIAG=$(tail -n 4 /tmp/pc-diag.log 2>/dev/null | tr '\n' '|' | tr -cd '[:print:]' | tr -d '"\\' | cut -c1-300)
+          DIAG=$(tail -n 6 /tmp/pc-diag.log 2>/dev/null | tr '\n' '|' | tr -cd '[:print:]' | tr -d '"\\' | cut -c1-300)
           [ -n "$PASS" ] && DIAG=${DIAG//$PASS/***}
           curl -s "$SB/rest/v1/rpc/pc_fail" -H "apikey: $KEY" -H "Content-Type: application/json" \
             -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\",\"p_msg\":\"linux: $STEPS :: $DIAG\"}"
@@ -177,7 +177,7 @@ jobs:
             Stage "usuario"
             $sec = ConvertTo-SecureString $pass -AsPlainText -Force
             if (Get-LocalUser -Name pc -ErrorAction SilentlyContinue) { Set-LocalUser -Name pc -Password $sec }
-            else { New-LocalUser -Name pc -Password $sec -PasswordNeverExpires -AccountNeverExpires | Out-Null }
+            else { New-LocalUser -Name pc -Password $sec -PasswordNeverExpires | Out-Null }
             Get-LocalGroup -SID S-1-5-32-544 | Add-LocalGroupMember -Member pc -ErrorAction SilentlyContinue
             Get-LocalGroup -SID S-1-5-32-555 | Add-LocalGroupMember -Member pc -ErrorAction SilentlyContinue
 
@@ -245,7 +245,7 @@ jobs:
               $null = Start-Process -FilePath .\bore.exe -ArgumentList "local","3389","--to","bore.pub" -RedirectStandardOutput bore.log -RedirectStandardError bore.err -WindowStyle Hidden -PassThru
               $port = ""
               for ($i = 0; $i -lt 15; $i++) {
-                $m = Select-String -Path bore.log,bore.err -Pattern 'bore\.pub:(\d+)' -ErrorAction SilentlyContinue | Select-Object -First 1
+                $m = Select-String -Path bore.log,bore.err -Pattern 'listening at bore\.pub:(\d+)' -ErrorAction SilentlyContinue | Select-Object -First 1
                 if ($m) { $port = $m.Matches[0].Groups[1].Value; break }
                 Start-Sleep -Seconds 2
               }
@@ -257,7 +257,10 @@ jobs:
               }
               if (-not $ok) { Stage "tentativa ${a}: tunel aberto mas sem resposta RDP" }
             }
-            if (-not $ok) { throw "tunel bore.pub nao entregou o RDP (porta=$port)" }
+            if (-not $ok) {
+              Get-Content bore.log,bore.err -Tail 3 -ErrorAction SilentlyContinue | ForEach-Object { Stage ("bore: " + $_) }
+              throw "tunel bore.pub nao entregou o RDP (porta=$port)"
+            }
             "HOST=${ip}:$port" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
             Stage "tunel verificado"
           } catch {
@@ -298,7 +301,7 @@ jobs:
         run: |
           $diag = Join-Path $env:RUNNER_TEMP 'pc-diag.txt'
           $d = ""
-          if (Test-Path $diag) { $d = (Get-Content $diag -Tail 4) -join ' | ' }
+          if (Test-Path $diag) { $d = (Get-Content $diag -Tail 6) -join ' | ' }
           if ($env:PASS) { $d = $d.Replace($env:PASS, '***') }
           $d = ($d -replace '[^\x20-\x7E]', ' ') -replace '["\\]', ''
           if ($d.Length -gt 300) { $d = $d.Substring($d.Length - 300) }
