@@ -18,7 +18,7 @@ jobs:
   # ================= LINUX (RealVNC Viewer) =================
   linux:
     if: ${{ inputs.os != 'windows' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 300
     steps:
       - name: Preparar funcoes de diagnostico
@@ -30,58 +30,21 @@ jobs:
           trap 'echo "ERRO: comando falhou na linha $LINENO: $BASH_COMMAND" >> "$D"' ERR
           LIB
 
-      - name: Instalar desktop e VNC
+      - name: Baixar scripts do repositorio
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+          sparse-checkout-cone-mode: true
+
+      - name: Instalar Xubuntu 26.04 (XFCE) e navegador
         id: pacotes
-        timeout-minutes: 12
-        run: |
-          source /tmp/lib.sh
-          stage "apt"
-          export DEBIAN_FRONTEND=noninteractive
-          sudo apt-get update -y || fail "apt update"
-          sudo apt-get install -y xfce4 xfce4-terminal tigervnc-standalone-server tigervnc-common dbus-x11 xauth \
-            || fail "apt install"
-          command -v Xvnc >/dev/null || fail "Xvnc nao encontrado apos instalar"
-          command -v vncpasswd >/dev/null || fail "vncpasswd nao encontrado apos instalar"
-          Xvnc -version 2>&1 | head -3 | tee -a "$D"
+        timeout-minutes: 15
+        run: bash scripts/linux-desktop.sh install
 
       - name: Iniciar servidor VNC e desktop
         id: vnc
-        timeout-minutes: 5
-        run: |
-          source /tmp/lib.sh
-          stage "senha"
-          PASS=$(openssl rand -hex 4)
-          echo "::add-mask::$PASS"
-          echo "PASS=$PASS" >> "$GITHUB_ENV"
-          mkdir -p ~/.vnc
-          printf '%s\n' "$PASS" | vncpasswd -f > ~/.vnc/passwd 2>>"$D" || fail "vncpasswd falhou"
-          chmod 600 ~/.vnc/passwd
-          [ -s ~/.vnc/passwd ] || fail "arquivo de senha VNC vazio"
-
-          stage "Xvnc"
-          nohup Xvnc :1 -geometry 1366x768 -depth 24 -rfbport 5901 \
-            -SecurityTypes VncAuth -rfbauth "$HOME/.vnc/passwd" -AlwaysShared -ac \
-            > /tmp/xvnc.log 2>&1 &
-          for i in $(seq 1 20); do
-            [ -S /tmp/.X11-unix/X1 ] && break
-            sleep 1
-          done
-          [ -S /tmp/.X11-unix/X1 ] || { tail -n 5 /tmp/xvnc.log | tee -a "$D"; fail "Xvnc nao iniciou"; }
-
-          stage "XFCE"
-          DISPLAY=:1 nohup dbus-launch --exit-with-session startxfce4 > /tmp/xfce.log 2>&1 &
-          sleep 6
-          pgrep -x xfce4-session >/dev/null || { tail -n 5 /tmp/xfce.log | tee -a "$D"; fail "xfce4-session nao iniciou"; }
-
-          stage "banner VNC local"
-          OK=0
-          for i in $(seq 1 15); do
-            B=$(timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5901; head -c 11 <&3' 2>/dev/null || true)
-            case "$B" in RFB*) OK=1; break ;; esac
-            sleep 2
-          done
-          [ "$OK" = 1 ] || fail "porta 5901 nao respondeu como VNC"
-          stage "VNC ok"
+        timeout-minutes: 6
+        run: bash scripts/linux-desktop.sh start
 
       - name: Abrir tunel e testar acesso externo
         id: tunel
