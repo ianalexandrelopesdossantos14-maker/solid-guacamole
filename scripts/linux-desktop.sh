@@ -226,7 +226,7 @@ do_install() {
   stage "apt update"
   sudo apt-get update -y >"$S/apt-update.log" 2>&1 || { tailsan "$S/apt-update.log" 3 | tee -a "$D"; echo; fail "apt update falhou"; }
 
-  local CORE=(tigervnc-standalone-server tigervnc-common dbus-x11 xauth x11-xserver-utils
+  local CORE=(tigervnc-standalone-server tigervnc-common tigervnc-tools dbus-x11 xauth x11-xserver-utils
               plasma-workspace plasma-desktop kwin-x11 systemsettings dolphin konsole)
   local EXTRA=(plasma-session-x11 kate ark spectacle plasma-systemmonitor htop
                kde-cli-tools kio-extras polkit-kde-agent-1 qt6-qpa-plugins breeze breeze-icon-theme
@@ -246,9 +246,16 @@ do_install() {
     || { tailsan "$S/apt-main.log" 5 220 | tee -a "$D"; echo; fail "apt install falhou"; }
 
   local b
-  for b in Xvnc vncpasswd startplasma-x11 plasmashell dolphin konsole systemsettings; do
+  for b in Xvnc startplasma-x11 plasmashell dolphin konsole systemsettings; do
     command -v "$b" >/dev/null 2>&1 || fail "programa ausente apos instalar: $b"
   done
+  if command -v tigervncpasswd >/dev/null 2>&1; then
+    VNCPASS_BIN=$(command -v tigervncpasswd)
+  elif command -v vncpasswd >/dev/null 2>&1; then
+    VNCPASS_BIN=$(command -v vncpasswd)
+  else
+    fail "tigervnc-tools foi instalado, mas tigervncpasswd/vncpasswd nao foi encontrado"
+  fi
   command -v kwin_x11 >/dev/null 2>&1 || [ -x /usr/bin/kwin_x11 ] \
     || fail "kwin_x11 ausente: a sessao X11 do Plasma nao existe neste Ubuntu (pacote kwin-x11 sem binario)"
   command -v kwriteconfig6 >/dev/null 2>&1 || ls /usr/lib/*/libexec/kf6/kwriteconfig6 >/dev/null 2>&1 \
@@ -547,7 +554,10 @@ do_start() {
   [ -n "${GITHUB_ENV:-}" ] && echo "PASS=$PASS" >> "$GITHUB_ENV"
   ( umask 077; printf '%s' "$PASS" > "$S/.vncpass" )
   mkdir -p "$HOME/.vnc"
-  printf '%s\n' "$PASS" | vncpasswd -f > "$HOME/.vnc/passwd" 2>>"$D" || fail "vncpasswd falhou"
+  local VNCPASS_BIN
+  VNCPASS_BIN=$(command -v tigervncpasswd || command -v vncpasswd || true)
+  [ -n "$VNCPASS_BIN" ] || fail "tigervncpasswd/vncpasswd nao encontrado; pacote tigervnc-tools ausente"
+  printf '%s\n' "$PASS" | "$VNCPASS_BIN" -f > "$HOME/.vnc/passwd" 2>>"$D" || fail "utilitario de senha TigerVNC falhou"
   chmod 600 "$HOME/.vnc/passwd"; [ -s "$HOME/.vnc/passwd" ] || fail "arquivo de senha VNC vazio"
 
   stage "limpando sessoes antigas"
