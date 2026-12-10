@@ -24,37 +24,70 @@ command_exists() {
   command -v "$1" >/dev/null 2>&1
 }
 
+# Suporte a execução como root ou usuário comum com sudo.
+if [[ "$(id -u)" -eq 0 ]]; then
+  SUDO=()
+else
+  command_exists sudo || {
+    echo "ERRO: sudo não está instalado."
+    exit 1
+  }
+  SUDO=(sudo)
+fi
+
 apt_install() {
-  DEBIAN_FRONTEND=noninteractive apt-get install -y \
-    --no-install-recommends "$@"
+  DEBIAN_FRONTEND=noninteractive \
+    "${SUDO[@]}" apt-get install -y --no-install-recommends "$@"
+}
+
+configure_xstartup() {
+  local config
+
+  config="$HOME/.config/tigervnc"
+  mkdir -p "$config" "$HOME/.vnc"
+
+  cat > "$config/xstartup" <<'EOF'
+#!/bin/sh
+
+unset SESSION_MANAGER
+unset DBUS_SESSION_BUS_ADDRESS
+
+export XDG_SESSION_TYPE=x11
+export XDG_CURRENT_DESKTOP=XFCE
+export XDG_SESSION_DESKTOP=xfce
+export DESKTOP_SESSION=xfce
+export XKL_XMODMAP_DISABLE=1
+
+if command -v dbus-run-session >/dev/null 2>&1; then
+    exec dbus-run-session -- startxfce4
+elif command -v dbus-launch >/dev/null 2>&1; then
+    exec dbus-launch --exit-with-session startxfce4
+else
+    exec startxfce4
+fi
+EOF
+
+  chmod +x "$config/xstartup"
+
+  # Compatibilidade com versões antigas do TigerVNC.
+  cp "$config/xstartup" "$HOME/.vnc/xstartup"
+  chmod +x "$HOME/.vnc/xstartup"
 }
 
 do_install() {
   log "Iniciando instalação do ambiente Linux..."
 
-  if [[ "$(id -u)" -ne 0 ]]; then
-    if command_exists sudo; then
-      SUDO="sudo"
-    else
-      fail "Execute como root ou instale sudo."
-    fi
-  else
-    SUDO=""
-  fi
+  log "Atualizando repositórios..."
+  "${SUDO[@]}" apt-get update -y ||
+    fail "Não foi possível atualizar os repositórios."
 
-  log "Atualizando lista de pacotes..."
-
-  $SUDO apt-get update -y || {
-    log "Primeira atualização falhou. Tentando novamente..."
-    sleep 3
-    $SUDO apt-get update -y || fail "Não foi possível atualizar os repositórios."
-  }
-
-  log "Instalando dependências principais..."
+  log "Instalando XFCE, VNC e dependências..."
 
   CORE_PACKAGES=(
     xfce4
     xfce4-terminal
+    dbus
+    dbus-daemon
     dbus-x11
     tigervnc-standalone-server
     tigervnc-common
@@ -74,23 +107,15 @@ do_install() {
     procps
     psmisc
     net-tools
+    python3
   )
 
-  $SUDO apt_install "${CORE_PACKAGES[@]}" || {
-    log "A instalação principal falhou."
+  apt_install "${CORE_PACKAGES[@]}" || {
     log "Tentando corrigir dependências..."
-    $SUDO apt-get --fix-broken install -y || true
-    $SUDO apt-get update -y || true
-    $SUDO apt_install "${CORE_PACKAGES[@]}" || {
-      log "Pacotes que não foram instalados:"
-      for package in "${CORE_PACKAGES[@]}"; do
-        if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null |
-          grep -q "install ok installed"; then
-          echo " - $package"
-        fi
-      done
-      fail "Não foi possível instalar os pacotes essenciais."
-    }
+    "${SUDO[@]}" apt-get --fix-broken install -y || true
+    "${SUDO[@]}" apt-get update -y || true
+    apt_install "${CORE_PACKAGES[@]}" ||
+      fail "Falha na instalação dos pacotes essenciais."
   }
 
   log "Instalando ferramentas opcionais..."
@@ -104,116 +129,125 @@ do_install() {
   )
 
   for package in "${OPTIONAL_PACKAGES[@]}"; do
-    $SUDO apt_install "$package" || \
-      log "Aviso: pacote opcional $package não foi instalado."
+    apt_install "$package" ||
+      log "Aviso: não foi possível instalar $package."
   done
 
   log "Configurando idioma..."
 
-  $SUDO sed -i 's/^# *pt_BR.UTF-8 UTF-8/pt_BR.UTF-8 UTF-8/' \
+  "${SUDO[@]}" sed -i \
+    's/^# *pt_BR.UTF-8 UTF-8/pt_BR.UTF-8 UTF-8/' \
     /etc/locale.gen 2>/dev/null || true
 
-  $SUDO locale-gen pt_BR.UTF-8 2>/dev/null || true
+  "${SUDO[@]}" locale-gen pt_BR.UTF-8 2>/dev/null || true
 
-  log "Configurando navegador..."
+  log "Configurando diretórios e sessão gráfica..."
 
-  if ! command_exists firefox; then
-    $SUDO apt_install firefox || \
-      log "Aviso: Firefox não foi instalado."
-  fi
-
-  log "Preparando diretórios do ambiente..."
-
-  mkdir -p "$HOME/.vnc"
-  mkdir -p "$HOME/.config/xfce4"
   mkdir -p "$HOME/Desktop"
+  configure_xstartup
 
-  cat > "$HOME/.vnc/xstartup" <<'EOF'
-#!/usr/bin/env bash
-unset SESSION_MANAGER
-unset DBUS_SESSION_BUS_ADDRESS
+  log "Verificando TigerVNC..."
 
-export XDG_SESSION_TYPE=x11
-export XDG_CURRENT_DESKTOP=XFCE
-export XDG_SESSION_DESKTOP=xfce
-
-exec dbus-launch --exit-with-session startxfce4
-EOF
-
-  chmod +x "$HOME/.vnc/xstartup"
-
-  log "Verificando instalação do servidor VNC..."
-
-  if ! command_exists Xtigervnc && ! command_exists Xvnc; then
-    fail "Servidor TigerVNC não encontrado após a instalação."
+  if ! command_exists tigervncserver; then
+    fail "Comando tigervncserver não encontrado."
   fi
 
-  log "Instalação do Linux concluída."
-}
-
-find_vnc_server() {
-  if command_exists Xtigervnc; then
-    command -v Xtigervnc
-  elif command_exists Xvnc; then
-    command -v Xvnc
-  else
-    return 1
-  fi
-}
-
-xvnc_start() {
-  local server
-  server="$(find_vnc_server)" || \
-    fail "Não foi encontrado Xvnc ou Xtigervnc."
-
-  mkdir -p "$LOG_DIR"
-  mkdir -p "$HOME/.vnc"
-
-  log "Iniciando servidor gráfico VNC..."
-
-  if pgrep -f "[X]tigervnc $DISPLAY_NUM" >/dev/null ||
-     pgrep -f "[X]vnc $DISPLAY_NUM" >/dev/null; then
-    log "Servidor VNC já está em execução."
-    return 0
+  if ! command_exists startxfce4; then
+    fail "Comando startxfce4 não encontrado."
   fi
 
-  "$server" "$DISPLAY_NUM" \
-    -geometry "$VNC_RESOLUTION" \
-    -depth "$VNC_DEPTH" \
-    -rfbport "$VNC_PORT" \
-    -localhost yes \
-    -SecurityTypes None \
-    -AlwaysShared \
-    -ac \
-    > "$LOG_DIR/vnc.log" 2>&1 &
+  if ! command_exists dbus-run-session &&
+     ! command_exists dbus-launch; then
+    fail "Não foi encontrado um iniciador de sessão D-Bus."
+  fi
 
-  echo $! > "$WORK_DIR/vnc.pid"
+  log "Instalação concluída."
 }
 
-xvnc_wait() {
-  log "Aguardando servidor VNC..."
+vnc_is_running() {
+  tigervncserver -list 2>/dev/null |
+    grep -Fq "$DISPLAY_NUM"
+}
+
+wait_for_vnc() {
+  log "Aguardando VNC na porta $VNC_PORT..."
 
   for attempt in $(seq 1 30); do
-    if command_exists nc && nc -z 127.0.0.1 "$VNC_PORT" 2>/dev/null; then
-      log "Servidor VNC está respondendo na porta $VNC_PORT."
-      return 0
-    fi
-
     if command_exists python3 &&
-       python3 -c "import socket; s=socket.socket(); s.settimeout(1); s.connect(('127.0.0.1',$VNC_PORT)); s.close()" 2>/dev/null; then
-      log "Servidor VNC está respondendo na porta $VNC_PORT."
+       python3 -c "
+import socket
+s = socket.socket()
+s.settimeout(1)
+s.connect(('127.0.0.1', $VNC_PORT))
+s.close()
+" 2>/dev/null; then
+      log "VNC está respondendo."
       return 0
     fi
 
     sleep 2
   done
 
-  log "Falha ao iniciar VNC. Últimas mensagens do log:"
-  tail -n 60 "$LOG_DIR/vnc.log" 2>/dev/null || true
-  fail "Servidor VNC não respondeu na porta $VNC_PORT."
+  log "Últimas mensagens do log VNC:"
+  find "$HOME/.config/tigervnc" "$HOME/.vnc" \
+    -maxdepth 1 -type f -name '*.log' \
+    -exec tail -n 40 {} \; 2>/dev/null || true
+
+  fail "VNC não respondeu na porta $VNC_PORT."
 }
 
-banner() {
+do_start() {
+  log "Preparando ambiente gráfico..."
+
+  command_exists tigervncserver ||
+    fail "TigerVNC não está instalado."
+
+  command_exists startxfce4 ||
+    fail "XFCE não está instalado."
+
+  configure_xstartup
+
+  export DISPLAY="$DISPLAY_NUM"
+  export XDG_SESSION_TYPE=x11
+  export XDG_CURRENT_DESKTOP=XFCE
+
+  if vnc_is_running; then
+    log "Já existe uma sessão VNC. Encerrando para reiniciar..."
+
+    tigervncserver -kill "$DISPLAY_NUM" ||
+      log "Aviso: não foi possível encerrar a sessão anterior."
+
+    sleep 2
+  fi
+
+  log "Iniciando TigerVNC com XFCE..."
+
+  tigervncserver "$DISPLAY_NUM" \
+    -geometry "$VNC_RESOLUTION" \
+    -depth "$VNC_DEPTH" \
+    -localhost yes \
+    -SecurityTypes None \
+    -AlwaysShared ||
+    fail "TigerVNC não conseguiu iniciar a sessão."
+
+  wait_for_vnc
+
+  sleep 5
+
+  log "Verificando sessão XFCE..."
+
+  if pgrep -u "$(id -u)" -f 'xfce4-session' >/dev/null; then
+    log "Sessão XFCE encontrada."
+  else
+    log "AVISO: processo xfce4-session não encontrado."
+    log "Verifique os logs de inicialização."
+    find "$HOME/.config/tigervnc" "$HOME/.vnc" \
+      -maxdepth 1 -type f -name '*.log' \
+      -exec tail -n 50 {} \; 2>/dev/null || true
+
+    fail "A sessão XFCE não permaneceu em execução."
+  fi
+
   echo
   echo "======================================"
   echo "       PC TEMPORÁRIO - LINUX"
@@ -224,57 +258,6 @@ banner() {
   echo "Resolução: $VNC_RESOLUTION"
   echo "======================================"
   echo
-}
-
-do_start() {
-  log "Preparando inicialização do desktop..."
-
-  if [[ ! -f "$HOME/.vnc/xstartup" ]]; then
-    log "Arquivo xstartup ausente. Criando configuração..."
-    mkdir -p "$HOME/.vnc"
-
-    cat > "$HOME/.vnc/xstartup" <<'EOF'
-#!/usr/bin/env bash
-unset SESSION_MANAGER
-unset DBUS_SESSION_BUS_ADDRESS
-export XDG_SESSION_TYPE=x11
-export XDG_CURRENT_DESKTOP=XFCE
-exec dbus-launch --exit-with-session startxfce4
-EOF
-
-    chmod +x "$HOME/.vnc/xstartup"
-  fi
-
-  xvnc_start
-  xvnc_wait
-
-  export DISPLAY="$DISPLAY_NUM"
-  export XDG_SESSION_TYPE=x11
-  export XDG_CURRENT_DESKTOP=XFCE
-
-  log "Iniciando área de trabalho XFCE..."
-
-  if ! pgrep -f "[s]tartxfce4" >/dev/null; then
-    nohup "$HOME/.vnc/xstartup" \
-      > "$LOG_DIR/xfce.log" 2>&1 &
-    echo $! > "$WORK_DIR/xfce.pid"
-  else
-    log "XFCE já está em execução."
-  fi
-
-  sleep 5
-
-  log "Verificando processos..."
-
-  pgrep -af 'Xtigervnc|Xvnc|xfce4-session|xfwm4' || true
-
-  log "Verificando porta VNC..."
-
-  if command_exists ss; then
-    ss -lntp 2>/dev/null | grep ":$VNC_PORT" || true
-  fi
-
-  banner
 
   log "Desktop Linux iniciado."
 }
@@ -283,20 +266,20 @@ do_status() {
   echo "Estado do PC TEMPORÁRIO"
   echo
 
-  if pgrep -af 'Xtigervnc|Xvnc' >/dev/null; then
+  if vnc_is_running; then
     echo "VNC: em execução"
   else
     echo "VNC: parado"
   fi
 
-  if pgrep -af 'xfce4-session' >/dev/null; then
+  if pgrep -u "$(id -u)" -f 'xfce4-session' >/dev/null; then
     echo "XFCE: em execução"
   else
     echo "XFCE: parado"
   fi
 
   echo
-  echo "Logs: $LOG_DIR"
+  echo "Logs: $HOME/.config/tigervnc"
 }
 
 case "${1:-}" in
