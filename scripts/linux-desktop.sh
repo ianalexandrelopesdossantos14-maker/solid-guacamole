@@ -27,7 +27,11 @@ mkdir -p "$S"
 stage() { echo "etapa: $1" | tee -a "$D"; }
 warn()  { echo "AVISO: $1" | tee -a "$D"; }
 fail()  { echo "ERRO: $1" | tee -a "$D"; exit 1; }
-have()  { apt-cache show "$1" >/dev/null 2>&1; }
+have() {
+  apt-cache policy "$1" 2>/dev/null |
+    awk '/Candidate:/ { if ($2 != "(none)") found=1 }
+         END { exit !found }'
+}
 slog()  { echo "$(date +%H:%M:%S) $1" >> "$S/supervisor.log"; }
 # texto seguro para o diagnostico: uma linha, sem aspas/barras e sem a senha
 san()   { local t; t=$(tr '\n"\\' '   ' | tr -cd '[:print:]' | cut -c1-"${1:-160}"); [ -n "${PASS:-}" ] && t=${t//$PASS/***}; printf '%s' "$t"; }
@@ -99,7 +103,17 @@ def vnc_auth(s, pw, mirrored):
     ch = recvn(s, 16)
     k = vnc_key(pw, mirrored)
     s.sendall(des_ecb(k, ch[:8]) + des_ecb(k, ch[8:]))
-    return struct.unpack(">I", recvn(s, 4))[0] == 0
+    if struct.unpack(">I", recvn(s, 4))[0] != 0:
+        return False
+
+    # ClientInit compartilhado e ServerInit: dimensoes, pixel format e nome.
+    s.sendall(b"\x01")
+    w, h = struct.unpack(">HH", recvn(s, 4))
+    recvn(s, 16)
+    name_len = struct.unpack(">I", recvn(s, 4))[0]
+    recvn(s, name_len)
+    s._efemero_size = (w, h)
+    return True
 
 
 def write_png(path, w, h, rgb):
@@ -112,12 +126,11 @@ def write_png(path, w, h, rgb):
 
 
 def screenshot(s):
+    w, h = s._efemero_size
     s.sendall(b"\x01")
-    w, h = struct.unpack(">HH", recvn(s, 4))
-    recvn(s, 16)
-    recvn(s, struct.unpack(">I", recvn(s, 4))[0])
-    s.sendall(struct.pack(">BxxxBBBBHHHBBBxxx", 0, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0))
-    s.sendall(struct.pack(">BxHi", 2, 1, 0))
+    recvn(s, 1)  # ServerCutText ou resposta inicial? consumido apenas se enviado espontaneamente
+    # Solicita formato de pixel 32-bit e atualizacao completa do framebuffer.
+    s.sendall(struct.pack(">BB", 0, 0) + struct.pack(">HHHHH", 0, 0, w, h, 0))
     s.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, w, h))
     fb = bytearray(w * h * 3)
     got = 0
@@ -213,17 +226,15 @@ do_install() {
   stage "apt update"
   sudo apt-get update -y >"$S/apt-update.log" 2>&1 || { tailsan "$S/apt-update.log" 3 | tee -a "$D"; echo; fail "apt update falhou"; }
 
-  # obrigatorios: sem eles nao existe desktop
   local CORE=(tigervnc-standalone-server tigervnc-common dbus-x11 xauth x11-xserver-utils
               plasma-workspace plasma-desktop kwin-x11 systemsettings dolphin konsole)
-  # desejaveis: o script segue sem eles e avisa
   local EXTRA=(plasma-session-x11 kate ark spectacle plasma-systemmonitor htop
                kde-cli-tools kio-extras polkit-kde-agent-1 qt6-qpa-plugins breeze breeze-icon-theme
                plasma-workspace-wallpapers kubuntu-wallpapers papirus-icon-theme
                libgl1-mesa-dri x11-utils xdotool imagemagick xdg-utils xdg-user-dirs
                net-tools dnsutils iputils-ping traceroute curl wget jq gpg ca-certificates
                fonts-inter fonts-noto-core fonts-noto-color-emoji
-               locales language-pack-pt-base language-pack-kde-pt-base python3-cryptography)
+               locales language-pack-pt-base python3-cryptography)
   local p LIST=()
   for p in "${CORE[@]}"; do
     have "$p" || fail "pacote obrigatorio ausente no Ubuntu 26.04: $p"
@@ -244,7 +255,6 @@ do_install() {
     || warn "kwriteconfig6 ausente: a aparencia usara so os padroes do KDE"
   stage "KDE Plasma $(plasmashell --version 2>/dev/null | awk '{print $2}') instalado"
 
-  # Firefox: no Ubuntu e snap (nao funciona aqui). Usa o repositorio .deb oficial da Mozilla.
   stage "navegador: Firefox (repositorio oficial da Mozilla)"
   local FF=0
   if sudo install -d -m 0755 /etc/apt/keyrings \
@@ -295,9 +305,9 @@ cleanup_old() {
   rm -f /tmp/.X11-unix/X1 /tmp/.X1-lock "$S/stop" 2>/dev/null || true
 }
 
-xvnc_start() {  # $@ = opcoes extras. Sempre VncAuth com a senha do PC; nunca SecurityTypes None.
+xvnc_start() {
   nohup Xvnc :1 -geometry "${W}x${H}" -depth 24 -rfbport "$VNC_PORT" -SecurityTypes VncAuth \
-    -rfbauth "$HOME/.vnc/passwd" -AlwaysShared -ac "$@" >"$S/xvnc.log" 2>&1 &
+    -rfbauth "$HOME/.vnc/passwd" -AlwaysShared "$@" >"$S/xvnc.log" 2>&1 &
   echo $! > "$S/xvnc.pid"
 }
 xvnc_wait() {
@@ -308,16 +318,16 @@ xvnc_wait() {
   done; return 1
 }
 boot_xvnc() {
-  local FLAGS="-pixelformat rgb888 -AcceptSetDesktopSize -FrameRate 30 -DeferUpdate 10 -CompareFB 2 -dpi 96" MODE=otimizado
-  xvnc_start $FLAGS
+  local FLAGS=(-pixelformat rgb888 -AcceptSetDesktopSize -FrameRate 30 -DeferUpdate 10 -CompareFB 2 -dpi 96) MODE=otimizado
+  xvnc_start "${FLAGS[@]}"
   if ! xvnc_wait; then
     warn "Xvnc recusou opcoes avancadas: $(tailsan "$S/xvnc.log" 2 120)"
     pkill -x Xvnc 2>/dev/null; sleep 1; rm -f /tmp/.X11-unix/X1 /tmp/.X1-lock
-    FLAGS=""; MODE=basico; xvnc_start
+    FLAGS=(); MODE=basico; xvnc_start
     xvnc_wait || { echo "ERRO: Xvnc nao iniciou: $(tailsan "$S/xvnc.log" 3 160)" | tee -a "$D"; return 1; }
   fi
-  echo "$MODE" > "$S/xvnc.mode"; echo "$FLAGS" > "$S/xvnc.flags"
-  DISPLAY=:1 xsetroot -solid '#12385c' 2>/dev/null || true   # nunca tela preta, nem por um instante
+  echo "$MODE" > "$S/xvnc.mode"; printf '%s\n' "${FLAGS[*]}" > "$S/xvnc.flags"
+  DISPLAY=:1 xsetroot -solid '#12385c' 2>/dev/null || true
   return 0
 }
 
@@ -335,7 +345,7 @@ session_env() {
   if [ -f /etc/xdg/menus/plasma-applications.menu ]; then export XDG_MENU_PREFIX=plasma-; else unset XDG_MENU_PREFIX; fi
 }
 
-save_env() {  # para o supervisor e para o status: sem senha
+save_env() {
   local SP; SP=$(pgrep -u "$(id -u)" -x plasmashell | head -1)
   [ -n "$SP" ] && export DBUS_SESSION_BUS_ADDRESS=$(tr '\0' '\n' < "/proc/$SP/environ" 2>/dev/null | grep '^DBUS_SESSION_BUS_ADDRESS=' | cut -d= -f2-)
   {
@@ -366,23 +376,19 @@ boot_session() {
 prepare_user() {
   find_kw
   mkdir -p "$HOME/.vnc" "$HOME/Desktop" "$HOME/Documentos" "$HOME/Downloads" "$HOME/Imagens" "$HOME/.config"
-  # sessao
-  kw startkderc General systemdBoot false          # nao depende de systemd --user (nao existe no runner)
+  kw startkderc General systemdBoot false
   kw ksplashrc KSplash Engine none; kw ksplashrc KSplash Theme None
   kw klaunchrc BusyCursorSettings Bouncing false
-  # janelas: sem compositor (nao ha GPU) e sem animacoes
   kw kwinrc Compositing Enabled false
   kw kwinrc Compositing OpenGLIsUnsafe true
   kw kwinrc org.kde.kdecoration2 ButtonsOnLeft ""
   kw kwinrc org.kde.kdecoration2 ButtonsOnRight IAX
   kw kwinrc Windows FocusPolicy ClickToFocus
   kw kdeglobals KDE AnimationDurationFactor 0
-  # servicos que so gastam RAM/CPU num PC temporario
   kw baloofilerc "Basic Settings" Indexing-Enabled false
   kw kwalletrc Wallet Enabled false
   kw kscreenlockerrc Daemon Autolock false
   kw kscreenlockerrc Daemon LockOnResume false
-  # aparencia clara e natural, azul tipo Windows 11
   [ -f /usr/share/color-schemes/BreezeLight.colors ] && kw kdeglobals General ColorScheme BreezeLight
   kw kdeglobals General AccentColor "0,120,212"
   kw kdeglobals KDE widgetStyle Breeze
@@ -397,8 +403,7 @@ prepare_user() {
   kw kcmfonts General forceFontDPI 96
   kw kcmfonts General XftAntialias true
   kw kcmfonts General XftHintStyle hintslight
-  kw kcmfonts General XftSubPixel none                # sem franjas coloridas no VNC
-  # idioma, teclado, navegador
+  kw kcmfonts General XftSubPixel none
   kw plasma-localerc Formats LANG pt_BR.UTF-8
   kw kxkbrc Layout Use true; kw kxkbrc Layout LayoutList br; kw kxkbrc Layout Model abnt2
   command -v firefox >/dev/null 2>&1 && kw kdeglobals General BrowserApplication firefox.desktop
@@ -406,17 +411,15 @@ prepare_user() {
   echo "$ICON" > "$S/icons"
 }
 
-post_config() {  # depois que o Plasma subiu: painel, menu, papel de parede, atalhos
+post_config() {
   local i
   for i in $(seq 1 30); do
     gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
       --method org.freedesktop.DBus.NameHasOwner org.kde.plasmashell 2>/dev/null | grep -q true && break
     sleep 1
   done
-  # painel inferior centralizado (referencia visual ao Windows 11), menu, programas fixados, bandeja e relogio
-  local JS='var ps = panels(); if (ps.length === 0) { var np = new Panel(); np.location = "bottom"; np.height = 44; np.addWidget("org.kde.plasma.kickoff"); np.addWidget("org.kde.plasma.icontasks"); np.addWidget("org.kde.plasma.marginsseparator"); np.addWidget("org.kde.plasma.systemtray"); np.addWidget("org.kde.plasma.digitalclock"); np.addWidget("org.kde.plasma.showdesktop"); ps = panels(); } var p = ps[0]; p.location = "bottom"; p.height = 44; p.alignment = "center"; p.floating = true; p.widgetIds.forEach(function(id) { var w = p.widgetById(id); if (w.type === "org.kde.plasma.icontasks") { w.currentConfigGroup = ["General"]; w.writeConfig("launchers", ["applications:org.kde.dolphin.desktop", "applications:firefox.desktop", "applications:org.kde.konsole.desktop", "applications:org.kde.kate.desktop", "applications:systemsettings.desktop"]); w.reloadConfig(); } }); print(ps.length);'
+    local JS='var ps = panels(); if (ps.length === 0) { var np = new Panel(); np.location = "bottom"; np.height = 44; np.addWidget("org.kde.plasma.kickoff"); np.addWidget("org.kde.plasma.icontasks"); np.addWidget("org.kde.plasma.marginsseparator"); np.addWidget("org.kde.plasma.systemtray"); np.addWidget("org.kde.plasma.digitalclock"); np.addWidget("org.kde.plasma.showdesktop"); ps = panels(); } var p = ps[0]; p.location = "bottom"; p.height = 44; p.alignment = "center"; p.floating = true; p.widgetIds.forEach(function(id) { var w = p.widgetById(id); if (w.type === "org.kde.plasma.icontasks") { w.currentConfigGroup = ["General"]; w.writeConfig("launchers", ["applications:org.kde.dolphin.desktop", "applications:firefox.desktop", "applications:org.kde.konsole.desktop", "applications:org.kde.kate.desktop", "applications:systemsettings.desktop"]); w.reloadConfig(); } }); print(ps.length);'
   plasma_eval "$JS" >"$S/layout.log" 2>&1 || warn "layout do painel: $(tailsan "$S/layout.log" 2 120)"
-  # papel de parede: o do KDE se existir; senao um degrade gerado (nunca preto)
   local WP; WP=$(find /usr/share/wallpapers -path '*/contents/images/*' \( -iname '*.jpg' -o -iname '*.png' -o -iname '*.webp' \) 2>/dev/null \
                  | grep -iE 'next|kubuntu|resolute|altai|1920x1080' | head -1)
   [ -z "$WP" ] && WP=$(find /usr/share/wallpapers -path '*/contents/images/*' \( -iname '*.jpg' -o -iname '*.png' \) 2>/dev/null | head -1)
@@ -428,7 +431,6 @@ post_config() {  # depois que o Plasma subiu: painel, menu, papel de parede, ata
     local JW='var ds = desktops(); for (var i = 0; i < ds.length; i++) { ds[i].wallpaperPlugin = "org.kde.image"; ds[i].currentConfigGroup = ["Wallpaper", "org.kde.image", "General"]; ds[i].writeConfig("Image", "file://'"$WP"'"); }'
     plasma_eval "$JW" >>"$S/layout.log" 2>&1 || true
   fi
-  # atalhos na area de trabalho
   local f
   for f in org.kde.dolphin org.kde.konsole org.kde.kate firefox; do
     [ -f "/usr/share/applications/$f.desktop" ] && { cp "/usr/share/applications/$f.desktop" "$HOME/Desktop/"; chmod +x "$HOME/Desktop/$f.desktop"; }
@@ -443,7 +445,7 @@ gen_wallpaper() {
   "$IMB" -size 1920x1080 gradient:'#0f3057-#2a9d8f' "$f" 2>/dev/null && echo "$f"
 }
 
-plasma_eval() {  # $1 = JavaScript do Plasma, sem aspas simples
+plasma_eval() {
   [ -f "$S/env.sh" ] && . "$S/env.sh"
   timeout 25 gdbus call --session --dest org.kde.plasmashell --object-path /PlasmaShell \
     --method org.kde.PlasmaShell.evaluateScript "'$1'"
@@ -451,7 +453,7 @@ plasma_eval() {  # $1 = JavaScript do Plasma, sem aspas simples
 
 # ============================================================== verificacoes (start e status)
 FAILS=0; WARNS=0
-res() { # nivel nome detalhe
+res() {
   case "$1" in FAIL) FAILS=$((FAILS+1)) ;; WARN) WARNS=$((WARNS+1)) ;; esac
   printf '%-5s %s: %s\n' "$1" "$2" "$3"
 }
@@ -463,12 +465,10 @@ run_checks() {
   export DISPLAY=:1
   local o
 
-  # --- processos da sessao
   pgrep -u "$(id -u)" -x Xvnc >/dev/null && res PASS "Xvnc" "rodando ($(cat "$S/xvnc.mode" 2>/dev/null))" || res FAIL "Xvnc" "nao esta rodando"
   pgrep -u "$(id -u)" -x kwin_x11 >/dev/null && res PASS "KWin (gerenciador de janelas)" "rodando" || res FAIL "KWin" "kwin_x11 nao esta rodando"
   pgrep -u "$(id -u)" -x plasmashell >/dev/null && res PASS "Plasma" "plasmashell rodando" || res FAIL "Plasma" "plasmashell nao esta rodando"
 
-  # --- VNC: sem acesso anonimo, com senha
   local cmd; cmd=$(pgrep -a -u "$(id -u)" -x Xvnc 2>/dev/null | head -1)
   if echo "$cmd" | grep -q 'SecurityTypes VncAuth' && ! echo "$cmd" | grep -qi 'SecurityTypes[= ]*None'; then
     res PASS "VNC so com senha" "Xvnc iniciado com VncAuth"
@@ -500,7 +500,6 @@ run_checks() {
     [ -n "$m" ] && [ "$m" -ge 20 ] && res PASS "Tela nao esta preta (X11)" "luminosidade $m/255" || res FAIL "Tela nao esta preta (X11)" "luminosidade ${m:-?}/255"
   fi
 
-  # --- painel, menu e papel de parede via Plasma
   o=$(plasma_eval 'var ps = panels(); var t = []; if (ps.length > 0) { ps[0].widgetIds.forEach(function(i) { t.push(ps[0].widgetById(i).type); }); } print(ps.length + "|" + t.join(","));' 2>&1)
   local np; np=$(echo "$o" | grep -o '[0-9]*|' | head -1 | tr -d '|')
   if [ -n "$np" ] && [ "$np" -ge 1 ]; then
@@ -514,26 +513,23 @@ run_checks() {
     && res PASS "Menu de aplicativos (arquivos)" "plasma-applications.menu e atalhos presentes" || res WARN "Menu de aplicativos (arquivos)" "arquivo do menu ou atalhos ausentes"
 
   [ "${SKIP_APPS:-0}" = 1 ] || run_app_checks
-
-  # --- uso de recursos (informativo)
   res INFO "Recursos" "RAM usada $(free -m | awk '/Mem:/{print $3}') MB, CPU ocupada $((100 - $(vmstat 1 3 2>/dev/null | tail -n 2 | awk '{s+=$15} END{printf "%.0f", s/NR}')))%"
   [ "$FAILS" = 0 ]
 }
 
-run_app_checks() {  # avisos: aplicativos nao impedem o desktop de funcionar
+run_app_checks() {
   export DISPLAY=:1
   local x
   smoke dolphin "dolphin --new-window $HOME" dolphin
   smoke konsole "konsole" konsole
   command -v firefox >/dev/null 2>&1 && res PASS "Firefox" "$(firefox --version 2>/dev/null | head -1)" || res WARN "Firefox" "nao instalado"
   for x in kate ark spectacle systemsettings plasma-systemmonitor; do command -v "$x" >/dev/null 2>&1 || res WARN "Aplicativo $x" "nao instalado"; done
-
 }
 
-smoke() {  # nome comando classe
+smoke() {
   local name=$1 cmd=$2 cls=$3 i ok=0
   command -v "$name" >/dev/null 2>&1 || { res WARN "$name" "nao instalado"; return; }
-  nohup $cmd >"$S/app-$name.log" 2>&1 &
+  nohup bash -c "$cmd" >"$S/app-$name.log" 2>&1 &
   for i in $(seq 1 20); do
     xdotool search --onlyvisible --class "$cls" >/dev/null 2>&1 && { ok=1; break; }
     sleep 1
@@ -546,6 +542,7 @@ smoke() {  # nome comando classe
 do_start() {
   local T0=$SECONDS
   PASS=${PASS:-$(openssl rand -hex 4)}
+  [[ "$PASS" =~ ^[a-zA-Z0-9]{1,8}$ ]] || fail "senha VNC invalida: use de 1 a 8 caracteres alfanumericos"
   echo "::add-mask::$PASS"
   [ -n "${GITHUB_ENV:-}" ] && echo "PASS=$PASS" >> "$GITHUB_ENV"
   ( umask 077; printf '%s' "$PASS" > "$S/.vncpass" )
@@ -569,7 +566,6 @@ do_start() {
   post_config
   save_env
 
-  # verificacao final: tenta algumas vezes, pois o Plasma ainda pode estar terminando de carregar
   local attempt OUT=""
   for attempt in 1 2 3; do
     OUT=$(SKIP_APPS=1 run_checks); local rc=$?
@@ -578,7 +574,7 @@ do_start() {
     stage "verificacao $attempt/3 com falhas; aguardando"; sleep 12
   done
   if ! echo "$OUT" | grep -q '^FAIL'; then
-    OUT="$OUT"$'\n'"$(run_app_checks)"; echo "$OUT" > "$S/checks.txt"   # Dolphin, Konsole, Firefox: uma vez so
+    OUT="$OUT"$'\n'"$(run_app_checks)"; echo "$OUT" > "$S/checks.txt"
   fi
   echo "$OUT" | grep -E '^(FAIL|WARN)' | while IFS= read -r l; do warn "$(printf '%s' "$l" | san 150)"; done
   if echo "$OUT" | grep -q '^FAIL'; then
@@ -586,7 +582,6 @@ do_start() {
     fail "o desktop KDE nao passou nas verificacoes (veja os itens FAIL)"
   fi
 
-  # mantem a sessao viva e encerra no fim do tempo do PC
   echo $(( $(date +%s) + ${MINUTES:-60} * 60 + 900 )) > "$S/deadline"
   setsid nohup bash "$SELF" supervise >>"$S/supervisor.log" 2>&1 < /dev/null &
   printf 'boot_s=%s\nram_mb=%s\nmodo=%s\nicones=%s\nresolucao=%sx%s\nplasma=%s\n' \
