@@ -1,3 +1,4 @@
+
 name: pc
 on:
   workflow_dispatch:
@@ -38,12 +39,20 @@ jobs:
 
       - name: Instalar Xubuntu 26.04 (XFCE) e navegador
         id: pacotes
-        timeout-minutes: 15
-        run: bash scripts/linux-desktop.sh install
+        timeout-minutes: 30
+        env:
+          DEBIAN_FRONTEND: noninteractive
+          APT_LISTCHANGES_FRONTEND: none
+        run: |
+          set -Eeuo pipefail
+          echo "Iniciando instalacao do desktop Linux..."
+          bash scripts/linux-desktop.sh install
 
       - name: Iniciar servidor VNC e desktop
         id: vnc
-        timeout-minutes: 6
+        timeout-minutes: 10
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: bash scripts/linux-desktop.sh start
 
       - name: Abrir tunel e testar acesso externo
@@ -161,7 +170,9 @@ jobs:
             else { New-LocalUser -Name pc -Password $sec -PasswordNeverExpires | Out-Null }
             Stage "grupos"
             foreach ($sid in 'S-1-5-32-544','S-1-5-32-555') {
-              try { Add-LocalGroupMember -SID $sid -Member pc -ErrorAction Stop }
+              try {
+                Add-LocalGroupMember -SID $sid -Member pc -ErrorAction Stop
+              }
               catch {
                 $gname = (New-Object System.Security.Principal.SecurityIdentifier $sid).Translate([System.Security.Principal.NTAccount]).Value.Split('\')[-1]
                 $null = net localgroup "$gname" pc /add
