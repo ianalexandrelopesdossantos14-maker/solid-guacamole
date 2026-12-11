@@ -1,3 +1,4 @@
+
 #!/usr/bin/env bash
 # =============================================================================
 # Efemero - Linux desktop: Ubuntu 26.04 + KDE Plasma 6 (X11) + TigerVNC
@@ -15,6 +16,7 @@
 #   EFEMERO_HEIGHT      altura (padrao: 720)
 #   EFEMERO_VNC_PORT    porta VNC (padrao: 5901)
 #   PASS                senha VNC individual
+#   SECRET              alternativa compativel com o workflow
 #   D                   arquivo de diagnostico
 # =============================================================================
 
@@ -28,6 +30,10 @@ VNC_PORT=${EFEMERO_VNC_PORT:-5901}
 DISPLAY_NUM=${EFEMERO_DISPLAY:-:1}
 DISPLAY_SOCKET="/tmp/.X11-unix/X${DISPLAY_NUM#:}"
 VNC_PASS_FILE="${HOME}/.vnc/passwd"
+
+# CORRECAO: aceita SECRET enviado pelo workflow ou PASS.
+PASS="${PASS:-${SECRET:-}}"
+export PASS
 
 export DEBIAN_FRONTEND=noninteractive
 export APT_LISTCHANGES_FRONTEND=none
@@ -81,7 +87,7 @@ find_vnc_password_tool() {
 
 write_vnc_password() {
   local tool
-  [ -n "${PASS:-}" ] || fail "variavel PASS nao foi definida"
+  [ -n "${PASS:-}" ] || fail "variavel PASS/SECRET nao foi definida"
   tool=$(find_vnc_password_tool) || fail "tigervncpasswd/vncpasswd nao encontrado"
 
   mkdir -p "$HOME/.vnc"
