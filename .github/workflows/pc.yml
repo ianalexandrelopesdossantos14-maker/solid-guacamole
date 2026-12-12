@@ -16,14 +16,16 @@ on:
 
 env:
   SB: https://hnmhyyhsfvvhhkmpgfuf.supabase.co
-  KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImhubWh5eWhzZnZ2aGhrbXBnZnVmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYzMzgxNDQsImV4cCI6MjExMTkxNDE0NH0.Hsx2WpovRKhcK0iv9WLq7NRnO3VLsb0PgM49AHdWLEc
+  KEY: ${{ secrets.SUPABASE_ANON_KEY }}
   PC_ID: ${{ inputs.pc_id }}
   SECRET: ${{ inputs.secret }}
   MINUTES: ${{ inputs.minutes }}
 
 jobs:
 
-  # ================= LINUX (RealVNC Viewer) =================
+  # ============================================================
+  # LINUX - RealVNC Viewer + AnyDesk opcional
+  # ============================================================
 
   linux:
     if: ${{ inputs.os != 'windows' }}
@@ -31,10 +33,10 @@ jobs:
     timeout-minutes: 300
 
     steps:
-
       - name: Preparar funcoes de diagnostico
+        shell: bash
         run: |
-          cat > /tmp/lib.sh << 'LIB'
+          cat > /tmp/lib.sh <<'LIB'
           D=/tmp/pc-diag.log
           stage() { echo "etapa: $1" | tee -a "$D"; }
           fail()  { echo "ERRO: $1" | tee -a "$D"; exit 1; }
@@ -48,14 +50,15 @@ jobs:
           sparse-checkout-cone-mode: true
 
       - name: Gerar senha individual do VNC
-        id: senha
+        id: senha_vnc
+        shell: bash
         run: |
           set -euo pipefail
-          PASS=$(openssl rand -hex 4)
+          PASS="$(openssl rand -hex 4)"
           echo "::add-mask::$PASS"
           echo "PASS=$PASS" >> "$GITHUB_ENV"
 
-      - name: Instalar Xubuntu 26.04 (XFCE) e navegador
+      - name: Instalar KDE Plasma 6 e navegador
         id: pacotes
         timeout-minutes: 15
         run: bash scripts/linux-desktop.sh install
@@ -68,9 +71,9 @@ jobs:
       - name: Abrir tunel e testar acesso externo
         id: tunel
         timeout-minutes: 8
+        shell: bash
         run: |
           source /tmp/lib.sh
-
           LOCAL=5901
 
           clean() {
@@ -79,9 +82,9 @@ jobs:
 
           parse() {
             clean "$1" |
-            grep -oE 'listening at [a-z0-9.-]+:[0-9]+|tcp://[a-z0-9.-]+:[0-9]+|from serveo\.net:[0-9]+' |
-            head -1 |
-            sed -E 's#^(listening at |tcp://|from )##' || true
+              grep -oE 'listening at [a-z0-9.-]+:[0-9]+|tcp://[a-z0-9.-]+:[0-9]+|from serveo\.net:[0-9]+' |
+              head -1 |
+              sed -E 's#^(listening at |tcp://|from )##' || true
           }
 
           check() {
@@ -98,8 +101,8 @@ jobs:
           SSHO="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -o ConnectTimeout=15"
 
           stage "download bore"
-
-          curl -fsSL -o bore.tgz https://github.com/ekzhang/bore/releases/download/v0.5.1/bore-v0.5.1-x86_64-unknown-linux-musl.tar.gz || stage "bore indisponivel para download"
+          curl -fsSL -o bore.tgz https://github.com/ekzhang/bore/releases/download/v0.5.1/bore-v0.5.1-x86_64-unknown-linux-musl.tar.gz ||
+            stage "bore indisponivel para download"
 
           tar xzf bore.tgz 2>/dev/null || true
 
@@ -113,7 +116,6 @@ jobs:
 
             pkill -x bore 2>/dev/null || true
             pkill -f 'ssh .*-R' 2>/dev/null || true
-
             rm -f t.log
 
             case "$prov" in
@@ -123,13 +125,9 @@ jobs:
               pinggy:*)
                 nohup ssh -p 443 $SSHO -R0:localhost:$LOCAL "tcp@${prov#pinggy:}" < /dev/null > t.log 2>&1 &
                 ;;
-              serveo)
-                nohup ssh $SSHO -R 0:localhost:$LOCAL serveo.net < /dev/null > t.log 2>&1 &
-                ;;
             esac
 
             P=""
-
             for i in $(seq 1 12); do
               P=$(parse t.log)
               [ -n "$P" ] && break
@@ -143,7 +141,6 @@ jobs:
 
             TH=${P%:*}
             TP=${P##*:}
-
             IP=$(getent ahostsv4 "$TH" | awk '{print $1; exit}')
             [ -n "$IP" ] || IP=$TH
 
@@ -160,59 +157,159 @@ jobs:
 
           echo "HOST=$IP:$TP" >> "$GITHUB_ENV"
           echo "VIA=$VIA" >> "$GITHUB_ENV"
-
           stage "tunel verificado via $VIA"
 
       - name: Avisar que esta pronto
         id: pronto
         timeout-minutes: 1
+        shell: bash
         run: |
           source /tmp/lib.sh
 
-          [ -n "$PASS" ] || fail "senha VNC nao foi gerada"
+          INFO=$(printf '{"host":"%s","password":"%s","via":"%s"}' "$HOST" "$PASS" "$VIA")
 
-          INFO=$(jq -n \
-            --arg host "$HOST" \
-            --arg password "$PASS" \
-            --arg via "$VIA" \
-            '{host:$host,password:$password,via:$via}')
-
-          BODY=$(jq -n \
-            --arg id "$PC_ID" \
-            --arg secret "$SECRET" \
-            --arg host "$HOST" \
-            --argjson info "$INFO" \
-            '{p_id:$id,p_secret:$secret,p_url:$host,p_info:$info}')
-
-          R=$(curl -s -o /dev/null -w '%{http_code}' \
-            "$SB/rest/v1/rpc/pc_ready" \
+          R=$(curl -s -o /dev/null -w '%{http_code}' "$SB/rest/v1/rpc/pc_ready" \
             -H "apikey: $KEY" \
             -H "Content-Type: application/json" \
-            -d "$BODY")
+            -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\",\"p_url\":\"$HOST\",\"p_info\":$INFO}")
 
           [ "$R" = "204" ] || [ "$R" = "200" ] ||
             fail "Supabase respondeu HTTP $R ao avisar"
 
+      - name: AnyDesk opcional
+        id: anydesk
+        continue-on-error: true
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          report() {
+            curl -sS --max-time 20 -w ' %{http_code}' "$SB/rest/v1/rpc/pc_anydesk" \
+              -H "apikey: $KEY" \
+              -H "Content-Type: application/json" \
+              -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\",\"p_anydesk\":$1}"
+          }
+
+          unavailable() {
+            local m
+            m=$(printf '%s' "$1" | tr '\n' ' ' | tr -cd '[:print:]' | tr -d '"\\' | cut -c1-180)
+            [ -n "${ADPW:-}" ] && m=${m//$ADPW/***}
+            echo "AnyDesk indisponivel: $m"
+            report "{\"status\":\"indisponivel\",\"motivo\":\"$m\"}" >/dev/null 2>&1 || true
+            exit 1
+          }
+
+          echo "etapa: instalando AnyDesk"
+
+          sudo install -m 0755 -d /etc/apt/keyrings
+
+          sudo curl -fsSL https://keys.anydesk.com/repos/DEB-GPG-KEY \
+            -o /etc/apt/keyrings/keys.anydesk.com.asc ||
+            unavailable "nao consegui baixar a chave do repositorio do AnyDesk"
+
+          sudo chmod a+r /etc/apt/keyrings/keys.anydesk.com.asc
+
+          echo "deb [signed-by=/etc/apt/keyrings/keys.anydesk.com.asc] https://deb.anydesk.com all main" |
+            sudo tee /etc/apt/sources.list.d/anydesk-stable.list >/dev/null
+
+          sudo apt-get update -y >/tmp/ad-update.log 2>&1 ||
+            unavailable "apt update falhou: $(tail -n 1 /tmp/ad-update.log)"
+
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y anydesk >/tmp/ad-install.log 2>&1 ||
+            unavailable "instalacao do anydesk falhou: $(tail -n 2 /tmp/ad-install.log)"
+
+          command -v anydesk >/dev/null ||
+            unavailable "programa anydesk ausente depois de instalar"
+
+          echo "etapa: configurando acesso nao assistido"
+
+          mkdir -p "$HOME/.anydesk"
+          printf 'ad.features.unattended=true\nad.security.allow_logon_token=true\n' >> "$HOME/.anydesk/user.conf"
+
+          sudo systemctl enable --now anydesk >/tmp/ad-svc.log 2>&1 ||
+            echo "systemctl nao iniciou o servico; tentando anydesk --service"
+
+          systemctl is-active --quiet anydesk ||
+            { (sudo nohup anydesk --service >/tmp/ad-svc2.log 2>&1 &); sleep 3; }
+
+          (DISPLAY=:1 nohup anydesk >/tmp/ad-gui.log 2>&1 &)
+
+          ON=0
+          ST=""
+
+          for i in $(seq 1 45); do
+            ST=$(sudo anydesk --get-status 2>/dev/null | tr -d ' \r\n' | tr 'A-Z' 'a-z')
+            [ "$ST" = "online" ] && { ON=1; break; }
+            sleep 2
+          done
+
+          [ "$ON" = 1 ] ||
+            unavailable "o AnyDesk nao ficou online em 90s (status: ${ST:-vazio})"
+
+          ADPW="$(openssl rand -hex 8)Aq7Z"
+          echo "::add-mask::$ADPW"
+
+          printf '%s\n' "$ADPW" | sudo anydesk --set-password >/tmp/ad-pw.log 2>&1 ||
+            unavailable "nao consegui definir a senha do acesso nao assistido: $(tail -n 2 /tmp/ad-pw.log)"
+
+          grep -qiE 'requires administrator|not set|failed' /tmp/ad-pw.log &&
+            unavailable "o AnyDesk recusou a senha: $(tail -n 2 /tmp/ad-pw.log)"
+
+          ID=""
+
+          for i in $(seq 1 15); do
+            ID=$(sudo anydesk --get-id 2>/dev/null | tr -d ' \r\n')
+            [[ "$ID" =~ ^[0-9]{9,12}$ ]] && break
+            ID=""
+            sleep 3
+          done
+
+          [ -n "$ID" ] || unavailable "o AnyDesk nao devolveu um ID valido"
+
+          systemctl is-active --quiet anydesk ||
+            pgrep -f 'anydesk --service' >/dev/null ||
+            unavailable "o servico do AnyDesk nao esta ativo"
+
+          ST=$(sudo anydesk --get-status 2>/dev/null | tr -d ' \r\n' | tr 'A-Z' 'a-z')
+          [ "$ST" = "online" ] ||
+            unavailable "o AnyDesk saiu do ar antes da confirmacao (status: ${ST:-vazio})"
+
+          R=$(report "{\"status\":\"disponivel\",\"id\":\"$ID\",\"password\":\"$ADPW\"}")
+
+          case "$R" in
+            "true 200")
+              echo "AnyDesk pronto: ID $ID (senha enviada ao Supabase)"
+              ;;
+            *)
+              unavailable "o Supabase nao aceitou os dados do AnyDesk"
+              ;;
+          esac
+
+      - name: Registrar AnyDesk indisponivel se a etapa nao terminou
+        if: steps.anydesk.outcome != 'success'
+        continue-on-error: true
+        shell: bash
+        run: |
+          curl -sS --max-time 20 -o /dev/null "$SB/rest/v1/rpc/pc_anydesk" \
+            -H "apikey: $KEY" \
+            -H "Content-Type: application/json" \
+            -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\",\"p_anydesk\":{\"status\":\"indisponivel\",\"motivo\":\"a configuracao do AnyDesk nao terminou (tempo esgotado ou erro inesperado)\"}}"
+
       - name: Manter ligado
         id: espera
+        shell: bash
         run: |
           END=$(( $(date +%s) + MINUTES * 60 ))
 
           while [ "$(date +%s)" -lt "$END" ]; do
-
-            S=$(curl -s --max-time 15 \
-              "$SB/rest/v1/rpc/pc_status" \
+            S=$(curl -s --max-time 15 "$SB/rest/v1/rpc/pc_status" \
               -H "apikey: $KEY" \
               -H "Content-Type: application/json" \
-              -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\"}" |
-              tr -d '"')
+              -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\"}" | tr -d '"')
 
             echo "status: $S"
 
             case "$S" in
-              apagado|expirado|erro|null)
-                break
-                ;;
+              apagado|expirado|erro|null) break ;;
             esac
 
             sleep 20
@@ -227,6 +324,7 @@ jobs:
         if: failure()
         env:
           STEPS: "pacotes=${{ steps.pacotes.outcome }} vnc=${{ steps.vnc.outcome }} tunel=${{ steps.tunel.outcome }} pronto=${{ steps.pronto.outcome }} espera=${{ steps.espera.outcome }}"
+        shell: bash
         run: |
           DIAG=$(tail -n 10 /tmp/pc-diag.log 2>/dev/null | tr '\n' '|' | tr -cd '[:print:]' | tr -d '"\\' | cut -c1-480)
 
@@ -237,7 +335,9 @@ jobs:
             -H "Content-Type: application/json" \
             -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\",\"p_msg\":\"linux: $STEPS :: $DIAG\"}"
 
-  # ================= WINDOWS (Windows App / RDP) =================
+  # ============================================================
+  # WINDOWS - RDP + AnyDesk opcional
+  # ============================================================
 
   windows:
     if: ${{ inputs.os == 'windows' }}
@@ -249,7 +349,6 @@ jobs:
         shell: pwsh
 
     steps:
-
       - name: Preparar usuario e RDP
         id: rdp
         timeout-minutes: 8
@@ -277,8 +376,7 @@ jobs:
 
             if (Get-LocalUser -Name pc -ErrorAction SilentlyContinue) {
               Set-LocalUser -Name pc -Password $sec
-            }
-            else {
+            } else {
               New-LocalUser -Name pc -Password $sec -PasswordNeverExpires | Out-Null
             }
 
@@ -287,8 +385,7 @@ jobs:
             foreach ($sid in 'S-1-5-32-544','S-1-5-32-555') {
               try {
                 Add-LocalGroupMember -SID $sid -Member pc -ErrorAction Stop
-              }
-              catch {
+              } catch {
                 $gname = (New-Object System.Security.Principal.SecurityIdentifier $sid).Translate([System.Security.Principal.NTAccount]).Value.Split('\')[-1]
                 $null = net localgroup "$gname" pc /add
               }
@@ -337,8 +434,8 @@ jobs:
 
             Stage "RDP ok"
             $global:LASTEXITCODE = 0
-          }
-          catch {
+
+          } catch {
             Add-Content -Path $diag -Value ("ERRO: " + $_.Exception.Message)
             Write-Host ("ERRO: " + $_.Exception.Message)
             throw
@@ -358,22 +455,12 @@ jobs:
 
           function Short($t, $n) {
             $t = (("$t" -replace '[^\x20-\x7E]', ' ') -replace '\s+', ' ' -replace '["\\]', '').Trim()
-            if ($t.Length -gt $n) {
-              return $t.Substring(0, $n)
-            }
-            else {
-              return $t
-            }
+            if ($t.Length -gt $n) { return $t.Substring(0, $n) } else { return $t }
           }
 
           function Tail($t, $n) {
             $t = (("$t" -replace '[^\x20-\x7E]', ' ') -replace '\s+', ' ' -replace '["\\]', '').Trim()
-            if ($t.Length -gt $n) {
-              return $t.Substring($t.Length - $n)
-            }
-            else {
-              return $t
-            }
+            if ($t.Length -gt $n) { return $t.Substring($t.Length - $n) } else { return $t }
           }
 
           function Test-Rdp($h, $p) {
@@ -387,37 +474,27 @@ jobs:
               [byte[]]$req = 0x03,0x00,0x00,0x13,0x0e,0xe0,0x00,0x00,0x00,0x00,0x00,0x01,0x00,0x08,0x00,0x00,0x00,0x00,0x00
 
               $s.Write($req, 0, $req.Length)
-
               $buf = New-Object byte[] 4
               $n = $s.Read($buf, 0, 4)
               $c.Close()
 
               return ($n -ge 1 -and $buf[0] -eq 3)
-            }
-            catch {
+            } catch {
               return $false
             }
           }
 
           function Clean($f) {
-            if (-not (Test-Path $f)) {
-              return ''
-            }
-
+            if (-not (Test-Path $f)) { return '' }
             $c = Get-Content $f -Raw
-
-            if (-not $c) {
-              return ''
-            }
-
+            if (-not $c) { return '' }
             return ($c -replace '\x1b\[[0-9;]*[A-Za-z]', '')
           }
 
           function Api-Text {
             try {
               return (Invoke-WebRequest -UseBasicParsing -TimeoutSec 3 -Uri 'http://127.0.0.1:4300/urls').Content
-            }
-            catch {
+            } catch {
               return ''
             }
           }
@@ -443,7 +520,6 @@ jobs:
             Stage ("ssh: " + (Short ((ssh -V 2>&1) | Out-String) 60))
 
             $key = Join-Path $env:RUNNER_TEMP 'pinggy_key'
-
             Remove-Item $key,"$key.pub" -ErrorAction SilentlyContinue
 
             Start-Process -FilePath ssh-keygen -ArgumentList '-t','ed25519','-N','""','-f',$key,'-q' -Wait -NoNewWindow
@@ -459,31 +535,25 @@ jobs:
             $tp = ""
 
             foreach ($prov in @('api:a.pinggy.io', 'api:free.pinggy.io', 'shell:a.pinggy.io', 'shell:free.pinggy.io')) {
-              if ($ok) {
-                break
-              }
+              if ($ok) { break }
 
               $mode, $h = $prov.Split(':')
-
               Stage "tunel: $prov"
 
               Get-Process ssh -ErrorAction SilentlyContinue | Stop-Process -Force
-
               Remove-Item t.out,t.err -ErrorAction SilentlyContinue
 
               $ssho = "-v -o BatchMode=yes -o IdentitiesOnly=yes -i `"$key`" -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ServerAliveInterval=30 -o ConnectTimeout=15"
 
               if ($mode -eq 'api') {
                 $cmd = "ssh -p 443 $ssho -N -L4300:localhost:4300 -R0:localhost:3389 tcp@$h < NUL > t.out 2> t.err"
-              }
-              else {
+              } else {
                 $cmd = "ssh -p 443 $ssho -R0:localhost:3389 tcp@$h < NUL > t.out 2> t.err"
               }
 
               try {
                 $null = Start-Process -FilePath cmd.exe -ArgumentList '/c', $cmd -WorkingDirectory (Get-Location).Path -WindowStyle Hidden
-              }
-              catch {
+              } catch {
                 Stage "$prov nao iniciou: $($_.Exception.Message)"
                 continue
               }
@@ -514,8 +584,7 @@ jobs:
 
               try {
                 $ip = ([System.Net.Dns]::GetHostAddresses($th) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1).IPAddressToString
-              }
-              catch {
+              } catch {
                 $ip = ""
               }
 
@@ -526,8 +595,7 @@ jobs:
               for ($i = 0; $i -lt 6 -and -not $ok; $i++) {
                 if (Test-Rdp $ip $tp) {
                   $ok = $true
-                }
-                else {
+                } else {
                   Start-Sleep -Seconds 3
                 }
               }
@@ -545,8 +613,8 @@ jobs:
             "VIA=pinggy" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
             Stage "tunel verificado via pinggy"
-          }
-          catch {
+
+          } catch {
             Add-Content -Path $diag -Value ("ERRO: " + $_.Exception.Message)
             Write-Host ("ERRO: " + $_.Exception.Message)
             throw
@@ -568,28 +636,200 @@ jobs:
             }
           } | ConvertTo-Json -Depth 5
 
-          $r = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$env:SB/rest/v1/rpc/pc_ready" -Headers @{ apikey = $env:KEY } -ContentType "application/json" -Body $body
+          $r = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$env:SB/rest/v1/rpc/pc_ready" `
+            -Headers @{ apikey = $env:KEY } `
+            -ContentType "application/json" `
+            -Body $body
 
           if ($r.StatusCode -ne 200 -and $r.StatusCode -ne 204) {
             throw "Supabase respondeu HTTP $($r.StatusCode)"
           }
+
+      - name: AnyDesk opcional
+        id: anydesk
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $adpw = $null
+
+          function Report($obj) {
+            $body = @{
+              p_id = $env:PC_ID
+              p_secret = $env:SECRET
+              p_anydesk = $obj
+            } | ConvertTo-Json -Depth 5
+
+            return Invoke-RestMethod -Method Post -Uri "$env:SB/rest/v1/rpc/pc_anydesk" `
+              -Headers @{ apikey = $env:KEY } `
+              -ContentType 'application/json' `
+              -Body $body `
+              -TimeoutSec 20
+          }
+
+          function Unavailable($m) {
+            $m = (("$m" -replace '[^\x20-\x7E]', ' ') -replace '["\\]', '').Trim()
+
+            if ($adpw) {
+              $m = $m.Replace($adpw, '***')
+            }
+
+            if ($m.Length -gt 180) {
+              $m = $m.Substring(0, 180)
+            }
+
+            Write-Host "AnyDesk indisponivel: $m"
+
+            try {
+              $null = Report @{ status = 'indisponivel'; motivo = $m }
+            } catch {}
+
+            throw "AnyDesk indisponivel"
+          }
+
+          Write-Host "etapa: instalando AnyDesk"
+
+          $dir = 'C:\Program Files (x86)\AnyDesk'
+          $exe = Join-Path $dir 'AnyDesk.exe'
+          $dl = Join-Path $env:RUNNER_TEMP 'AnyDesk.exe'
+
+          try {
+            Invoke-WebRequest -UseBasicParsing -Uri 'https://download.anydesk.com/AnyDesk.exe' -OutFile $dl -TimeoutSec 180
+          } catch {
+            Unavailable "download do instalador falhou: $($_.Exception.Message)"
+          }
+
+          $sig = Get-AuthenticodeSignature -FilePath $dl
+
+          if ($sig.Status -ne 'Valid' -or "$($sig.SignerCertificate.Subject)" -notmatch 'AnyDesk') {
+            Unavailable "assinatura digital do instalador invalida ($($sig.Status))"
+          }
+
+          $null = Start-Process -FilePath $dl -ArgumentList "--install `"$dir`" --start-with-win --silent" -Wait -PassThru
+
+          for ($i = 0; $i -lt 30 -and -not (Test-Path $exe); $i++) {
+            Start-Sleep -Seconds 2
+          }
+
+          if (-not (Test-Path $exe)) {
+            Unavailable "a instalacao nao criou o AnyDesk.exe"
+          }
+
+          Write-Host "etapa: configurando acesso nao assistido"
+
+          $svc = $null
+
+          for ($i = 0; $i -lt 20 -and -not $svc; $i++) {
+            $svc = Get-Service -Name AnyDesk -ErrorAction SilentlyContinue
+            if (-not $svc) {
+              Start-Sleep -Seconds 2
+            }
+          }
+
+          if (-not $svc) {
+            Unavailable "o servico AnyDesk nao foi criado"
+          }
+
+          if ($svc.Status -ne 'Running') {
+            Start-Service -Name AnyDesk
+          }
+
+          (Get-Service -Name AnyDesk).WaitForStatus('Running', [TimeSpan]::FromSeconds(45))
+
+          $online = $false
+          $supported = $false
+          $st = ''
+
+          for ($i = 0; $i -lt 45 -and -not $online; $i++) {
+            $st = ((& $exe --get-status | Out-String).Trim()).ToLower()
+
+            if ($st) {
+              $supported = $true
+            }
+
+            if ($st -eq 'online') {
+              $online = $true
+            } else {
+              Start-Sleep -Seconds 2
+            }
+          }
+
+          if (-not $online -and $supported) {
+            Unavailable "o AnyDesk nao ficou online em 90s (status: $st)"
+          }
+
+          $adpw = (-join ((48..57) + (65..90) + (97..122) | Get-Random -Count 16 | ForEach-Object { [char]$_ })) + 'Aq7Z'
+
+          Write-Output "::add-mask::$adpw"
+
+          $adpw | & $exe --set-password | Out-Null
+
+          $id = ''
+          $o = ''
+
+          for ($i = 0; $i -lt 15 -and -not $id; $i++) {
+            $o = ((& $exe --get-id | Out-String).Trim())
+
+            if ($o -match '^\d{9,12}$') {
+              $id = $o
+            } else {
+              Start-Sleep -Seconds 3
+            }
+          }
+
+          if (-not $id) {
+            Unavailable "o AnyDesk nao devolveu um ID valido (resposta: $o)"
+          }
+
+          if ((Get-Service -Name AnyDesk).Status -ne 'Running') {
+            Unavailable "o servico AnyDesk parou antes da confirmacao"
+          }
+
+          $ok = Report @{ status = 'disponivel'; id = $id; password = $adpw }
+
+          if ($ok -ne $true) {
+            Unavailable "o Supabase nao aceitou os dados do AnyDesk"
+          }
+
+          Write-Host "AnyDesk pronto: ID $id (a senha foi enviada ao Supabase e nao e exibida aqui)"
+
+      - name: Registrar AnyDesk indisponivel se a etapa nao terminou
+        if: steps.anydesk.outcome != 'success'
+        continue-on-error: true
+        run: |
+          $b = @{
+            p_id = $env:PC_ID
+            p_secret = $env:SECRET
+            p_anydesk = @{
+              status = 'indisponivel'
+              motivo = 'a configuracao do AnyDesk nao terminou (tempo esgotado ou erro inesperado)'
+            }
+          } | ConvertTo-Json -Depth 5
+
+          try {
+            $null = Invoke-RestMethod -Method Post -Uri "$env:SB/rest/v1/rpc/pc_anydesk" `
+              -Headers @{ apikey = $env:KEY } `
+              -ContentType 'application/json' `
+              -Body $b `
+              -TimeoutSec 20
+          } catch {}
 
       - name: Manter ligado
         id: espera
         run: |
           $end = (Get-Date).AddMinutes([int]$env:MINUTES)
           $h = @{ apikey = $env:KEY }
-          $b = @{
-            p_id = $env:PC_ID
-            p_secret = $env:SECRET
-          } | ConvertTo-Json
+          $b = @{ p_id = $env:PC_ID; p_secret = $env:SECRET } | ConvertTo-Json
 
           while ((Get-Date) -lt $end) {
             try {
-              $r = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$env:SB/rest/v1/rpc/pc_status" -Headers $h -ContentType "application/json" -Body $b
+              $r = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$env:SB/rest/v1/rpc/pc_status" `
+                -Headers $h `
+                -ContentType "application/json" `
+                -Body $b
+
               $s = $r.Content.Trim().Trim('"')
-            }
-            catch {
+            } catch {
               $s = "falha-de-rede"
               Write-Host "falha ao consultar: $_"
             }
@@ -604,9 +844,11 @@ jobs:
           }
 
           try {
-            Invoke-RestMethod -Method Post -Uri "$env:SB/rest/v1/rpc/pc_end" -Headers $h -ContentType "application/json" -Body $b
-          }
-          catch {}
+            Invoke-RestMethod -Method Post -Uri "$env:SB/rest/v1/rpc/pc_end" `
+              -Headers $h `
+              -ContentType "application/json" `
+              -Body $b
+          } catch {}
 
       - name: Registrar falha no site
         if: failure()
@@ -636,5 +878,8 @@ jobs:
             p_msg = "windows: $env:STEPS :: $d"
           } | ConvertTo-Json
 
-          Invoke-RestMethod -Method Post -Uri "$env:SB/rest/v1/rpc/pc_fail" -Headers @{ apikey = $env:KEY } -ContentType "application/json" -Body $b
-          
+          Invoke-RestMethod -Method Post -Uri "$env:SB/rest/v1/rpc/pc_fail" `
+            -Headers @{ apikey = $env:KEY } `
+            -ContentType "application/json" `
+            -Body $b
+            
