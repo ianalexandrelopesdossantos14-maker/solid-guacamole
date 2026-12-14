@@ -98,15 +98,46 @@ jobs:
           echo "VIA=$VIA" >> "$GITHUB_ENV"
           stage "tunel verificado via $VIA"
 
+      
       - name: Avisar que esta pronto
         id: pronto
         timeout-minutes: 1
         run: |
           source /tmp/lib.sh
-          INFO=$(printf '{"host":"%s","password":"%s","via":"%s"}' "$HOST" "$PASS" "$VIA")
-          R=$(curl -s -o /dev/null -w '%{http_code}' "$SB/rest/v1/rpc/pc_ready" -H "apikey: $KEY" -H "Content-Type: application/json" \
-            -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\",\"p_url\":\"$HOST\",\"p_info\":$INFO}")
-          [ "$R" = "204" ] || [ "$R" = "200" ] || fail "Supabase respondeu HTTP $R ao avisar"
+
+          [ -n "${HOST:-}" ] || fail "HOST nao foi definido"
+          [ -n "${VNC_PASSWORD:-}" ] || fail "VNC_PASSWORD nao chegou do linux-desktop.sh"
+          [ -n "${VIA:-}" ] || fail "VIA nao foi definida"
+
+          echo "::add-mask::$VNC_PASSWORD"
+
+          BODY=$(jq -n \
+            --arg id "$PC_ID" \
+            --arg secret "$SECRET" \
+            --arg host "$HOST" \
+            --arg password "$VNC_PASSWORD" \
+            --arg via "$VIA" \
+            '{
+              p_id: $id,
+              p_secret: $secret,
+              p_url: $host,
+              p_info: {
+                host: $host,
+                password: $password,
+                via: $via
+              }
+            }')
+
+          R=$(curl -sS -o /tmp/pc-ready-response.txt -w '%{http_code}' \
+            "$SB/rest/v1/rpc/pc_ready" \
+            -H "apikey: $KEY" \
+            -H "Content-Type: application/json" \
+            -d "$BODY")
+
+          [ "$R" = "204" ] || [ "$R" = "200" ] || fail "Supabase respondeu HTTP $R ao avisar: $(cat /tmp/pc-ready-response.txt | cut -c1-200)"
+
+          stage "PC registrado no Supabase com senha VNC"
+
 
       - name: AnyDesk em ambiente separado (opcional, independente do RealVNC)
         id: anydesk
