@@ -31,7 +31,6 @@ DISPLAY_NUM=${EFEMERO_DISPLAY:-:1}
 DISPLAY_SOCKET="/tmp/.X11-unix/X${DISPLAY_NUM#:}"
 VNC_PASS_FILE="${HOME}/.vnc/passwd"
 
-# CORRECAO: aceita SECRET enviado pelo workflow ou PASS.
 PASS="${PASS:-${SECRET:-}}"
 export PASS
 
@@ -86,25 +85,44 @@ find_vnc_password_tool() {
 }
 
 write_vnc_password() {
-  local tool
+  local tool VNC_PASSWORD
   [ -n "${PASS:-}" ] || fail "variavel PASS/SECRET nao foi definida"
-  tool=$(find_vnc_password_tool) || fail "tigervncpasswd/vncpasswd nao encontrado"
+
+  tool=$(find_vnc_password_tool) ||
+    fail "tigervncpasswd/vncpasswd nao encontrado"
 
   mkdir -p "$HOME/.vnc"
   chmod 700 "$HOME/.vnc"
 
-  # TigerVNC usa autenticacao VNC tradicional, que considera no maximo 8 bytes.
-  # A senha original nao e gravada em texto puro.
-  if ! printf '%s\n' "${PASS:0:8}" | "$tool" -f > "$VNC_PASS_FILE" 2>"$S/vncpasswd.log"; then
+  # TigerVNC considera somente os primeiros 8 bytes da senha.
+  VNC_PASSWORD="${PASS:0:8}"
+
+  [ -n "$VNC_PASSWORD" ] || fail "senha VNC ficou vazia"
+
+  echo "::add-mask::$VNC_PASSWORD"
+
+  if ! printf '%s\n' "$VNC_PASSWORD" |
+    "$tool" -f > "$VNC_PASS_FILE" 2>"$S/vncpasswd.log"; then
     fail "nao foi possivel criar a senha VNC: $(tail_sanitize "$S/vncpasswd.log" 3 140)"
   fi
 
-  [ -s "$VNC_PASS_FILE" ] || fail "arquivo de senha VNC ficou vazio"
+  [ -s "$VNC_PASS_FILE" ] ||
+    fail "arquivo de senha VNC ficou vazio"
+
   chmod 600 "$VNC_PASS_FILE"
+
+  # Disponibiliza a MESMA senha usada pelo TigerVNC nas proximas etapas.
+  if [ -n "${GITHUB_ENV:-}" ]; then
+    printf 'VNC_PASSWORD=%s\n' "$VNC_PASSWORD" >> "$GITHUB_ENV" ||
+      fail "nao foi possivel exportar VNC_PASSWORD para o GitHub Actions"
+  fi
+
+  export VNC_PASSWORD
 }
 
 install_packages() {
   need_root_or_sudo
+
   stage "atualizando lista de pacotes"
   sudo apt-get update -y >"$S/apt-update.log" 2>&1 ||
     fail "apt update falhou: $(tail_sanitize "$S/apt-update.log" 5 180)"
@@ -128,6 +146,7 @@ install_packages() {
     fonts-noto-core
     locales
   )
+
   local optional=(
     plasma-session-x11
     systemsettings
@@ -155,12 +174,14 @@ install_packages() {
     fonts-noto-color-emoji
     language-pack-pt-base
   )
+
   local packages=() p
 
   for p in "${required[@]}"; do
     have_package "$p" || fail "pacote obrigatorio indisponivel: $p"
     packages+=("$p")
   done
+
   for p in "${optional[@]}"; do
     if have_package "$p"; then
       packages+=("$p")
@@ -180,26 +201,28 @@ install_packages() {
       fail "executavel ausente depois da instalacao: $bin"
   done
 
-  # Configura idioma sem tornar a instalacao dependente dele.
   if [ -f /etc/locale.gen ]; then
     sudo sed -i 's/^[# ]*pt_BR.UTF-8 UTF-8/pt_BR.UTF-8 UTF-8/' /etc/locale.gen || true
-    sudo locale-gen pt_BR.UTF-8 >/dev/null 2>&1 || warn "nao foi possivel gerar pt_BR.UTF-8"
+    sudo locale-gen pt_BR.UTF-8 >/dev/null 2>&1 ||
+      warn "nao foi possivel gerar pt_BR.UTF-8"
   fi
 
   sudo ln -sf /usr/share/zoneinfo/America/Sao_Paulo /etc/localtime 2>/dev/null || true
+
   stage "instalacao concluida"
 }
 
 stop_desktop() {
   stage "encerrando desktop anterior"
+
   if [ -s "$S/xvnc.pid" ]; then
     kill "$(cat "$S/xvnc.pid")" 2>/dev/null || true
   fi
+
   if [ -s "$S/session.pid" ]; then
     kill "$(cat "$S/session.pid")" 2>/dev/null || true
   fi
 
-  # Encerra somente os processos desta sessao/display.
   pkill -u "$(id -u)" -f "Xvnc ${DISPLAY_NUM}" 2>/dev/null || true
   pkill -u "$(id -u)" -f "startplasma-x11" 2>/dev/null || true
   pkill -u "$(id -u)" -f "plasmashell" 2>/dev/null || true
@@ -228,6 +251,7 @@ prepare_environment() {
   export MOZ_ENABLE_WAYLAND=0
   export NO_AT_BRIDGE=1
   export XDG_RUNTIME_DIR="/tmp/runtime-$(id -u)"
+
   mkdir -p "$XDG_RUNTIME_DIR"
   chmod 700 "$XDG_RUNTIME_DIR"
 }
@@ -248,6 +272,7 @@ configure_plasma() {
 
 wait_for_port() {
   local i
+
   for i in $(seq 1 30); do
     if python3 - "$VNC_PORT" <<'PY'
 import socket,sys
@@ -261,39 +286,53 @@ except Exception:
 finally:
     s.close()
 PY
-    then return 0; fi
+    then
+      return 0
+    fi
+
     sleep 1
   done
+
   return 1
 }
 
 wait_for_desktop() {
   local i
+
   for i in $(seq 1 90); do
     if pgrep -u "$(id -u)" -x kwin_x11 >/dev/null 2>&1 &&
        pgrep -u "$(id -u)" -x plasmashell >/dev/null 2>&1; then
       return 0
     fi
-    if [ -s "$S/session.pid" ] && ! kill -0 "$(cat "$S/session.pid")" 2>/dev/null; then
+
+    if [ -s "$S/session.pid" ] &&
+       ! kill -0 "$(cat "$S/session.pid")" 2>/dev/null; then
       break
     fi
+
     sleep 1
   done
+
   return 1
 }
 
 start_desktop() {
   check_dimensions
   need_root_or_sudo
-  command -v Xvnc >/dev/null 2>&1 || fail "Xvnc nao instalado; execute install"
-  command -v startplasma-x11 >/dev/null 2>&1 || fail "KDE Plasma X11 nao instalado; execute install"
+
+  command -v Xvnc >/dev/null 2>&1 ||
+    fail "Xvnc nao instalado; execute install"
+
+  command -v startplasma-x11 >/dev/null 2>&1 ||
+    fail "KDE Plasma X11 nao instalado; execute install"
+
   write_vnc_password
   stop_desktop
   prepare_environment
   configure_plasma
 
   stage "iniciando Xvnc ${W}x${H} na porta ${VNC_PORT}"
-  # Somente opcoes basicas e amplamente suportadas pelo TigerVNC.
+
   nohup Xvnc "$DISPLAY_NUM" \
     -geometry "${W}x${H}" \
     -depth 24 \
@@ -302,26 +341,39 @@ start_desktop() {
     -rfbauth "$VNC_PASS_FILE" \
     -AlwaysShared \
     >"$S/xvnc.log" 2>&1 &
+
   echo $! > "$S/xvnc.pid"
 
   local i
+
   for i in $(seq 1 30); do
-    if [ -S "$DISPLAY_SOCKET" ]; then break; fi
+    if [ -S "$DISPLAY_SOCKET" ]; then
+      break
+    fi
+
     if ! kill -0 "$(cat "$S/xvnc.pid")" 2>/dev/null; then
       fail "Xvnc encerrou: $(tail_sanitize "$S/xvnc.log" 8 180)"
     fi
+
     sleep 1
   done
-  [ -S "$DISPLAY_SOCKET" ] || fail "Xvnc nao criou o socket X11: $(tail_sanitize "$S/xvnc.log" 5 160)"
-  wait_for_port || fail "porta VNC ${VNC_PORT} nao abriu: $(tail_sanitize "$S/xvnc.log" 5 160)"
+
+  [ -S "$DISPLAY_SOCKET" ] ||
+    fail "Xvnc nao criou o socket X11: $(tail_sanitize "$S/xvnc.log" 5 160)"
+
+  wait_for_port ||
+    fail "porta VNC ${VNC_PORT} nao abriu: $(tail_sanitize "$S/xvnc.log" 5 160)"
 
   export DISPLAY="$DISPLAY_NUM"
+
   xsetroot -solid '#12385c' 2>/dev/null || true
   setxkbmap -layout br -model abnt2 2>/dev/null || true
 
   stage "iniciando KDE Plasma 6 (X11, renderizacao por software)"
+
   nohup dbus-launch --exit-with-session startplasma-x11 \
     >"$S/plasma.log" 2>&1 &
+
   echo $! > "$S/session.pid"
 
   wait_for_desktop ||
@@ -338,28 +390,45 @@ start_desktop() {
 
 desktop_status() {
   local ok=1
+
   echo "Efemero Linux status"
-  if [ -s "$S/xvnc.pid" ] && kill -0 "$(cat "$S/xvnc.pid")" 2>/dev/null; then
+
+  if [ -s "$S/xvnc.pid" ] &&
+     kill -0 "$(cat "$S/xvnc.pid")" 2>/dev/null; then
     echo "Xvnc=running"
   else
-    echo "Xvnc=stopped"; ok=0
+    echo "Xvnc=stopped"
+    ok=0
   fi
+
   if pgrep -u "$(id -u)" -x plasmashell >/dev/null 2>&1; then
     echo "Plasma=running"
   else
-    echo "Plasma=stopped"; ok=0
+    echo "Plasma=stopped"
+    ok=0
   fi
-  if [ -s "$S/ready" ]; then echo "Ready=yes"; else echo "Ready=no"; ok=0; fi
+
+  if [ -s "$S/ready" ]; then
+    echo "Ready=yes"
+  else
+    echo "Ready=no"
+    ok=0
+  fi
+
   return "$((1-ok))"
 }
 
 resize_desktop() {
   local size=${1:-}
+
   [[ "$size" =~ ^([0-9]{3,4})x([0-9]{3,4})$ ]] ||
     fail "use: linux-desktop.sh resize 1600x900"
+
   W=${BASH_REMATCH[1]}
   H=${BASH_REMATCH[2]}
+
   check_dimensions
+
   if command -v xrandr >/dev/null 2>&1; then
     DISPLAY="$DISPLAY_NUM" xrandr --fb "${W}x${H}" 2>/dev/null &&
       {
@@ -369,6 +438,7 @@ resize_desktop() {
         return 0
       }
   fi
+
   fail "nao foi possivel redimensionar; este servidor Xvnc pode exigir reinicio"
 }
 
