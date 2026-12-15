@@ -9,7 +9,7 @@ on:
 
 env:
   SB: https://hnmhyyhsfvvhhkmpgfuf.supabase.co
-  KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImhubWh5eWhzZnZ2aGhrbXBnZnVmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYzMzgxNDQsImV4cCI6MjExMTkxNDE0NH0.Hsx2WpovRKhcK0iv9WLq7NRnO3VLsb0PgM49AHdWLEc
+  KEY: ${{ secrets.SUPABASE_ANON_KEY }}
   PC_ID: ${{ inputs.pc_id }}
   SECRET: ${{ inputs.secret }}
   MINUTES: ${{ inputs.minutes }}
@@ -98,15 +98,46 @@ jobs:
           echo "VIA=$VIA" >> "$GITHUB_ENV"
           stage "tunel verificado via $VIA"
 
+      
       - name: Avisar que esta pronto
         id: pronto
         timeout-minutes: 1
         run: |
           source /tmp/lib.sh
-          INFO=$(printf '{"host":"%s","password":"%s","via":"%s"}' "$HOST" "$PASS" "$VIA")
-          R=$(curl -s -o /dev/null -w '%{http_code}' "$SB/rest/v1/rpc/pc_ready" -H "apikey: $KEY" -H "Content-Type: application/json" \
-            -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\",\"p_url\":\"$HOST\",\"p_info\":$INFO}")
-          [ "$R" = "204" ] || [ "$R" = "200" ] || fail "Supabase respondeu HTTP $R ao avisar"
+
+          [ -n "${HOST:-}" ] || fail "HOST nao foi definido"
+          [ -n "${VNC_PASSWORD:-}" ] || fail "VNC_PASSWORD nao chegou do linux-desktop.sh"
+          [ -n "${VIA:-}" ] || fail "VIA nao foi definida"
+
+          echo "::add-mask::$VNC_PASSWORD"
+
+          BODY=$(jq -n \
+            --arg id "$PC_ID" \
+            --arg secret "$SECRET" \
+            --arg host "$HOST" \
+            --arg password "$VNC_PASSWORD" \
+            --arg via "$VIA" \
+            '{
+              p_id: $id,
+              p_secret: $secret,
+              p_url: $host,
+              p_info: {
+                host: $host,
+                password: $password,
+                via: $via
+              }
+            }')
+
+          R=$(curl -sS -o /tmp/pc-ready-response.txt -w '%{http_code}' \
+            "$SB/rest/v1/rpc/pc_ready" \
+            -H "apikey: $KEY" \
+            -H "Content-Type: application/json" \
+            -d "$BODY")
+
+          [ "$R" = "204" ] || [ "$R" = "200" ] || fail "Supabase respondeu HTTP $R ao avisar: $(cat /tmp/pc-ready-response.txt | cut -c1-200)"
+
+          stage "PC registrado no Supabase com senha VNC"
+
 
       - name: AnyDesk em ambiente separado (opcional, independente do RealVNC)
         id: anydesk
@@ -118,9 +149,11 @@ jobs:
         if: steps.anydesk.outcome != 'success'
         continue-on-error: true
         run: |
-          curl -sS --max-time 20 -o /dev/null "$SB/rest/v1/rpc/pc_anydesk" \
-            -H "apikey: $KEY" -H "Content-Type: application/json" \
-            -d "{\"p_id\":\"$PC_ID\",\"p_secret\":\"$SECRET\",\"p_anydesk\":{\"status\":\"indisponivel\",\"motivo\":\"a configuracao do AnyDesk nao terminou (tempo esgotado ou erro inesperado)\"}}"
+          if [ ! -f /tmp/efemero-ad/report-attempted ]; then
+            curl -sS --max-time 20 -o /dev/null "$SB/rest/v1/rpc/pc_anydesk" \\
+              -H "apikey: $KEY" -H "Content-Type: application/json" \\
+              -d "{\\"p_id\\":\\"$PC_ID\\",\\"p_secret\\":\\"$SECRET\\",\\"p_anydesk\\":{\\"status\\":\\"indisponivel\\",\\"motivo\\":\\"a configuracao do AnyDesk nao terminou (tempo esgotado ou erro inesperado)\\"}}"
+          fi
 
       - name: Manter ligado
         id: espera
@@ -340,7 +373,10 @@ jobs:
             if ($adpw) { $m = $m.Replace($adpw, '***') }
             if ($m.Length -gt 180) { $m = $m.Substring(0, 180) }
             Write-Host "AnyDesk indisponivel: $m"
-            try { $null = Report @{ status = 'indisponivel'; motivo = $m } } catch {}
+            try {
+              $null = Report @{ status = 'indisponivel'; motivo = $m }
+              New-Item -ItemType File -Path (Join-Path $env:RUNNER_TEMP 'anydesk-report-attempted') -Force | Out-Null
+            } catch {}
             throw "AnyDesk indisponivel"
           }
           Write-Host "etapa: instalando AnyDesk"
@@ -368,11 +404,12 @@ jobs:
             if ($st) { $supported = $true }
             if ($st -eq 'online') { $online = $true } else { Start-Sleep -Seconds 2 }
           }
-          if (-not $online -and $supported) { Unavailable "o AnyDesk nao ficou online em 90s (status: $st)" }
+          if (-not $online) { Unavailable "o AnyDesk nao confirmou status online em 90s (status: $st)" }
 
           $adpw = (-join ((48..57) + (65..90) + (97..122) | Get-Random -Count 16 | ForEach-Object { [char]$_ })) + 'Aq7Z'
           Write-Output "::add-mask::$adpw"
           $adpw | & $exe --set-password | Out-Null
+          if ($LASTEXITCODE -ne 0) { Unavailable "o AnyDesk recusou a configuracao da senha (codigo $LASTEXITCODE)" }
 
           $id = ''; $o = ''
           for ($i = 0; $i -lt 15 -and -not $id; $i++) {
@@ -384,15 +421,21 @@ jobs:
           $payload = @{ status = 'disponivel'; id = $id; password = $adpw; ambiente = 'Windows (mesmo computador da conexao original)' }
           if ($online) { $payload.conexao = 'online' }   # so informa online se o AnyDesk confirmou
           $ok = Report $payload
-          if ($ok -ne $true) { Unavailable "o Supabase nao aceitou os dados do AnyDesk" }
+                              if ($ok -ne $true) { Unavailable "o Supabase nao aceitou os dados do AnyDesk" }
+          New-Item -ItemType File -Path (Join-Path $env:RUNNER_TEMP 'anydesk-report-attempted') -Force | Out-Null
           Write-Host "AnyDesk pronto: ID $id (a senha foi enviada ao Supabase e nao e exibida aqui)"
 
       - name: AnyDesk - registrar indisponivel se a etapa nao terminou
         if: steps.anydesk.outcome != 'success'
         continue-on-error: true
         run: |
-          $b = @{ p_id = $env:PC_ID; p_secret = $env:SECRET; p_anydesk = @{ status = 'indisponivel'; motivo = 'a configuracao do AnyDesk nao terminou (tempo esgotado ou erro inesperado)' } } | ConvertTo-Json -Depth 5
-          try { $null = Invoke-RestMethod -Method Post -Uri "$env:SB/rest/v1/rpc/pc_anydesk" -Headers @{ apikey = $env:KEY } -ContentType 'application/json' -Body $b -TimeoutSec 20 } catch {}
+          $marker = Join-Path $env:RUNNER_TEMP 'anydesk-report-attempted'
+          if (-not (Test-Path $marker)) {
+            $b = @{ p_id = $env:PC_ID; p_secret = $env:SECRET; p_anydesk = @{ status = 'indisponivel'; motivo = 'a configuracao do AnyDesk nao terminou (tempo esgotado ou erro inesperado)' } } | ConvertTo-Json -Depth 5
+            try {
+              $null = Invoke-RestMethod -Method Post -Uri "$env:SB/rest/v1/rpc/pc_anydesk" -Headers @{ apikey = $env:KEY } -ContentType 'application/json' -Body $b -TimeoutSec 20
+            } catch {}
+          }
 
       - name: Manter ligado
         id: espera
