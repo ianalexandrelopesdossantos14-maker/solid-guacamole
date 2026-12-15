@@ -39,7 +39,9 @@ clean_msg() { local m; m=$(printf '%s' "$1" | tr '\n' ' ' | tr -cd '[:print:]' |
 unavailable() {
   local m; m=$(clean_msg "$1")
   echo "AnyDesk indisponivel: $m"
-  report "{\"status\":\"indisponivel\",\"motivo\":\"$m\"}" >/dev/null 2>&1 || true
+  local RR
+  RR=$(report "{\"status\":\"indisponivel\",\"motivo\":\"$m\"}" 2>/dev/null || true)
+  case "$RR" in "true 200"|"true 204"|" 200"|" 204") touch "$S/report-attempted" 2>/dev/null || true ;; esac
   stop_env2 quiet
   exit 1
 }
@@ -92,6 +94,7 @@ stop_env2() {
 # ---- start -----------------------------------------------------------------------
 do_start() {
   local T0=$SECONDS i
+  rm -f "$S/report-attempted"
   for b in startplasma-x11 kwin_x11 plasmashell; do
     command -v "$b" >/dev/null 2>&1 || unavailable "o desktop KDE do ambiente 1 nao esta instalado ($b ausente); o ambiente 2 reutiliza os mesmos pacotes"
   done
@@ -122,13 +125,14 @@ do_start() {
   say "criando o usuario e a tela do ambiente 2 ($AD_USER, $AD_DISPLAY)"
   id "$AD_USER" >/dev/null 2>&1 || sudo useradd -m -s /bin/bash "$AD_USER" || unavailable "nao consegui criar o usuario $AD_USER"
   sudo passwd -l "$AD_USER" >/dev/null 2>&1 || true
-  echo "$AD_USER ALL=(ALL) NOPASSWD:ALL" | sudo tee "/etc/sudoers.d/efemero-ad" >/dev/null; sudo chmod 440 /etc/sudoers.d/efemero-ad 2>/dev/null || true
+  # O usuario do ambiente AnyDesk nao recebe sudo irrestrito.
+  sudo rm -f "/etc/sudoers.d/efemero-ad" 2>/dev/null || true
   local U; U=$(ad_uid); [ -n "$U" ] || unavailable "usuario $AD_USER nao existe depois de criar"
   sudo install -d -m 700 -o "$AD_USER" -g "$AD_USER" "/run/user/$U" || unavailable "nao consegui criar /run/user/$U"
   locale -a 2>/dev/null | grep -qi 'pt_br.utf' && ADLANG=pt_BR.UTF-8 || ADLANG=C.UTF-8
 
   sudo rm -f "$XDIR/X$DNUM" "/tmp/.X$DNUM-lock" 2>/dev/null || true
-  as_ad bash -c "exec nohup nice -n 10 Xvfb $AD_DISPLAY -screen 0 ${W}x${H}x24 -nolisten tcp -ac +extension RANDR >'$S/xvfb.log' 2>&1" &
+  as_ad env DISPLAY="$AD_DISPLAY" HOME="/home/$AD_USER" nohup nice -n 10 Xvfb "$AD_DISPLAY" -screen 0 "${W}x${H}x24" -nolisten tcp -ac +extension RANDR >"$S/xvfb.log" 2>&1 &
   for i in $(seq 1 20); do [ -S "$XDIR/X$DNUM" ] && break; sleep 1; done
   [ -S "$XDIR/X$DNUM" ] || unavailable "o Xvfb $AD_DISPLAY nao iniciou: $(tailm "$S/xvfb.log" 2)"
 
@@ -140,7 +144,7 @@ do_start() {
   adkw kscreenlockerrc Daemon Autolock false; adkw kscreenlockerrc Daemon LockOnResume false
   adkw kdeglobals General ColorScheme BreezeLight
   local ENVARGS; mapfile -t ENVARGS < <(ad_env)
-  as_ad bash -c "cd ~ && exec nohup nice -n 10 env ${ENVARGS[*]@Q} dbus-launch --exit-with-session startplasma-x11 >'$S/plasma.log' 2>&1" &
+  as_ad env "${ENVARGS[@]}" nohup nice -n 10 dbus-launch --exit-with-session startplasma-x11 >"$S/plasma.log" 2>&1 &
   for i in $(seq 1 90); do
     pgrep -u "$AD_USER" -x kwin_x11 >/dev/null && pgrep -u "$AD_USER" -x plasmashell >/dev/null && break
     sleep 1
@@ -166,7 +170,7 @@ do_start() {
   as_ad bash -c "mkdir -p ~/.anydesk && printf 'ad.features.unattended=true\nad.security.allow_logon_token=true\n' >> ~/.anydesk/user.conf"
   sudo systemctl enable --now anydesk >"$S/svc.log" 2>&1 || say "systemctl nao iniciou o servico; tentando anydesk --service"
   systemctl is-active --quiet anydesk || { (sudo nohup anydesk --service >"$S/svc2.log" 2>&1 &); sleep 3; }
-  as_ad bash -c "cd ~ && exec nohup nice -n 10 env ${ENVARGS[*]@Q} anydesk >'$S/anydesk-gui.log' 2>&1" &
+  as_ad env "${ENVARGS[@]}" nohup nice -n 10 anydesk >"$S/anydesk-gui.log" 2>&1 &
   sleep 3
   local ON=0 ST=""
   for i in $(seq 1 45); do
@@ -207,7 +211,7 @@ do_start() {
   alive
   local R; R=$(report "{\"status\":\"disponivel\",\"id\":\"$ID\",\"password\":\"$ADPW\",\"conexao\":\"online\",\"ambiente\":\"sessao grafica separada (Xvfb $AD_DISPLAY, usuario $AD_USER)\"}")
   case "$R" in
-    "true 200") echo "AnyDesk pronto em $((SECONDS - T0))s: ID $ID, ambiente separado $AD_DISPLAY (a senha foi enviada ao Supabase e nao e exibida aqui)" ;;
+    "true 200") touch "$S/report-attempted"; echo "AnyDesk pronto em $((SECONDS - T0))s: ID $ID, ambiente separado $AD_DISPLAY (a senha foi enviada ao Supabase e nao e exibida aqui)" ;;
     *) unavailable "o Supabase nao aceitou os dados do AnyDesk (resposta: $(printf '%s' "$R" | tail -c 30))" ;;
   esac
 }
