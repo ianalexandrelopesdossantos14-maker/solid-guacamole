@@ -36,7 +36,7 @@ jobs:
           sparse-checkout: scripts
           sparse-checkout-cone-mode: true
 
-      - name: Instalar Xubuntu 26.04 (XFCE) e navegador
+      - name: Instalar Termux Desktop adaptado (Openbox + Polybar)
         id: pacotes
         timeout-minutes: 15
         run: bash scripts/linux-desktop.sh install
