@@ -41,7 +41,7 @@ jobs:
         timeout-minutes: 15
         run: |
           sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xfce4 xfce4-goodies tigervnc-standalone-server tigervnc-tools dbus-x11 xauth xfdesktop4 xfce4-artwork
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xfce4 xfce4-goodies tigervnc-standalone-server tigervnc-tools dbus-x11 xauth xfdesktop4 xfdesktop4-data
 
       - name: Iniciar servidor VNC e XFCE
         id: vnc
@@ -524,4 +524,3 @@ jobs:
           $b = @{ p_id = $env:PC_ID; p_secret = $env:SECRET; p_msg = "windows: $env:STEPS :: $d" } | ConvertTo-Json
           Invoke-RestMethod -Method Post -Uri "$env:SB/rest/v1/rpc/pc_fail" -Headers @{ apikey = $env:KEY } -ContentType "application/json" -Body $b
           
-
