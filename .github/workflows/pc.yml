@@ -41,7 +41,7 @@ jobs:
         timeout-minutes: 15
         run: |
           sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xfce4 xfce4-goodies tigervnc-standalone-server tigervnc-tools dbus-x11 xauth xfdesktop4 xfdesktop4-data
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xfce4 xfce4-goodies tigervnc-standalone-server tigervnc-tools dbus-x11 xauth xfdesktop4 xfdesktop4-data feh
 
       - name: Iniciar servidor VNC e XFCE
         id: vnc
@@ -57,50 +57,36 @@ jobs:
           #!/bin/sh
           unset SESSION_MANAGER
           unset DBUS_SESSION_BUS_ADDRESS
-          exec dbus-launch --exit-with-session startxfce4
+          exec dbus-launch --exit-with-session sh -c '
+            (
+              sleep 8
+              WALL=$(find /usr/share/backgrounds /usr/share/xfce4/backdrops -type f \( -iname "xfce-blue.*" -o -iname "xfce-teal.*" \) 2>/dev/null | head -n 1)
+              if [ -z "$WALL" ]; then
+                WALL=$(find /usr/share/backgrounds/xfce /usr/share/xfce4/backdrops -type f \( -iname "*.jpg" -o -iname "*.png" \) 2>/dev/null | head -n 1)
+              fi
+              if [ -z "$WALL" ]; then echo "Wallpaper oficial nao encontrado"; exit 1; fi
+              pgrep -x xfdesktop >/dev/null || xfdesktop &
+              sleep 3
+              PROPS=$(xfconf-query -c xfce4-desktop -l | grep -E "/last-image$" || true)
+              if [ -z "$PROPS" ]; then
+                MON=$(xrandr --query | awk "/ connected/{print \$1; exit}")
+                PROPS="/backdrop/screen0/monitor${MON:-VNC-0}/workspace0/last-image"
+              fi
+              for PROP in $PROPS; do
+                xfconf-query -c xfce4-desktop -p "$PROP" -s "$WALL" || xfconf-query -c xfce4-desktop -p "$PROP" -n -t string -s "$WALL"
+                STYLE="${PROP%/last-image}/image-style"
+                xfconf-query -c xfce4-desktop -p "$STYLE" -s 5 || xfconf-query -c xfce4-desktop -p "$STYLE" -n -t int -s 5
+              done
+              xfdesktop --reload || feh --bg-fill "$WALL"
+              echo "Wallpaper: $WALL"
+            ) > "$HOME/xfce-wallpaper.log" 2>&1 &
+            exec startxfce4
+          '
           EOF
           chmod 700 ~/.vnc/xstartup
           tigervncserver :1 -localhost yes -geometry 1280x720 -depth 24 -SecurityTypes VncAuth -PasswordFile "$HOME/.vnc/passwd" -xstartup "$HOME/.vnc/xstartup"
           echo "VNC_PASSWORD=$VNC_PASSWORD" >> "$GITHUB_ENV"
           stage "XFCE iniciado"
-
-      - name: Restaurar papel de parede oficial do XFCE
-        run: |
-          export DISPLAY=:1
-          WALL=""
-          for candidate in /usr/share/backgrounds/xfce/xfce-blue.jpg /usr/share/backgrounds/xfce/xfce-blue.png /usr/share/backgrounds/xfce/xfce-teal.jpg /usr/share/backgrounds/xfce/xfce-teal.png; do
-            if [ -f "$candidate" ]; then WALL="$candidate"; break; fi
-          done
-          if [ -z "$WALL" ]; then
-            WALL=$(find /usr/share/backgrounds/xfce -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.svg' \) 2>/dev/null | sort | head -n 1 || true)
-          fi
-          if [ -z "$WALL" ]; then echo 'Wallpaper oficial nao encontrado'; exit 0; fi
-          for i in $(seq 1 30); do
-            PID=$(pgrep -u "$(id -u)" -x xfce4-session | head -n 1 || true)
-            if [ -n "$PID" ]; then
-              BUS=$(tr '\0' '\n' < "/proc/$PID/environ" | sed -n 's/^DBUS_SESSION_BUS_ADDRESS=//p' | head -n 1)
-              if [ -n "$BUS" ]; then export DBUS_SESSION_BUS_ADDRESS="$BUS"; break; fi
-            fi
-            sleep 1
-          done
-          if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then echo 'Sessao D-Bus nao encontrada'; exit 0; fi
-          if ! pgrep -u "$(id -u)" -x xfdesktop >/dev/null; then
-            nohup xfdesktop >/tmp/xfdesktop.log 2>&1 </dev/null &
-          fi
-          for i in $(seq 1 15); do
-            PROPS=$(xfconf-query -c xfce4-desktop -l 2>/dev/null | grep -E '^/backdrop/.*/last-image$' || true)
-            [ -n "$PROPS" ] && break
-            sleep 1
-          done
-          if [ -z "$PROPS" ]; then echo 'Propriedades do wallpaper ainda indisponiveis'; exit 0; fi
-          while IFS= read -r prop; do
-            [ -n "$prop" ] || continue
-            xfconf-query -c xfce4-desktop -p "$prop" -s "$WALL"
-            STYLE="${prop%/last-image}/image-style"
-            xfconf-query -c xfce4-desktop -p "$STYLE" -n -t int -s 5
-          done <<< "$PROPS"
-          xfdesktop --reload || true
-          echo "Wallpaper XFCE: $WALL"
 
       - name: Abrir tunel e testar acesso externo
         id: tunel
@@ -524,3 +510,5 @@ jobs:
           $b = @{ p_id = $env:PC_ID; p_secret = $env:SECRET; p_msg = "windows: $env:STEPS :: $d" } | ConvertTo-Json
           Invoke-RestMethod -Method Post -Uri "$env:SB/rest/v1/rpc/pc_fail" -Headers @{ apikey = $env:KEY } -ContentType "application/json" -Body $b
           
+
+   
